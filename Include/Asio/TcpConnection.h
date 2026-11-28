@@ -32,9 +32,9 @@
 #include <mutex>
 #include <memory>
 #include <deque>
-#include <utility>
 #include <atomic>
-#include <array>
+#include <vector>
+#include <cstdint>
 
 /*! \brief The core_lib namespace. */
 namespace core_lib
@@ -54,8 +54,7 @@ class TcpConnections;
  *
  * This class is the one of the fundamental building blocks for the other TCP networking classes.
  */
-class CORE_LIBRARY_DLL_SHARED_API TcpConnection final
-    : public std::enable_shared_from_this<TcpConnection>
+class TcpConnection final : public std::enable_shared_from_this<TcpConnection>
 {
     using msg_ptr_t  = std::shared_ptr<defs::char_buffer_t>; // dynamic-only
     using msg_pool_t = std::vector<defs::char_buffer_t>;     // pool blocks (fixed-size)
@@ -77,7 +76,7 @@ class CORE_LIBRARY_DLL_SHARED_API TcpConnection final
     struct EnqueuePreparedSendHandler
     {
         std::shared_ptr<TcpConnection> self;
-        TcpConnection::PendingWrite write;
+        TcpConnection::PendingWrite    write;
 
         EnqueuePreparedSendHandler(std::shared_ptr<TcpConnection> s, PendingWrite&& w)
             : self(std::move(s))
@@ -117,12 +116,31 @@ public:
      * details.
      */
     TcpConnection(asio_compat::io_service_t&                 ioService,
-                std::shared_ptr<TcpConnections> const&     connections,
-                defs::check_bytes_left_to_read_t const&    checkBytesLeftToRead,
-                defs::message_received_handler_t const&    messageReceivedHandler,
-                TcpConnSettings const&                     settings                 = {},
-                defs::message_received_handler_ex_t const& messageReceivedHandlerEx = {},
-                defs::check_bytes_left_to_read_ex_t const& checkBytesLeftToReadEx   = {});
+                  std::shared_ptr<TcpConnections> const&     connections,
+                  defs::check_bytes_left_to_read_t const&    checkBytesLeftToRead,
+                  defs::message_received_handler_t const&    messageReceivedHandler,
+                  TcpConnSettings const&                     settings                 = {},
+                  defs::message_received_handler_ex_t const& messageReceivedHandlerEx = {},
+                  defs::check_bytes_left_to_read_ex_t const& checkBytesLeftToReadEx   = {});
+    /*!
+     * \brief [Deprecated] Initialisation constructor.
+     * \param[in] ioService - Reference to I/O service.
+     * \param[in] connections - Reference to TCP connections object.
+     * \param[in] minAmountToRead - Minimum amount to read.
+     * \param[in] checkBytesLeftToRead - Check bytes left to read callback.
+     * \param[in] messageReceivedHandler - Message received handler callback.
+     * \param[in] sendOption - Socket send option.
+     * \param[in] maxAllowedUnsentAsyncMessages - Maximum allowed number of unsent async messages.
+     * \param[in] sendPoolMsgSize - Default size of message in pool. Set to 0 to not use the pool
+     * and instead use dynamic allocation.
+     */
+    TcpConnection(asio_compat::io_service_t&             ioService,
+                  std::shared_ptr<TcpConnections> const& connections, size_t minAmountToRead,
+                  defs::check_bytes_left_to_read_t const& checkBytesLeftToRead,
+                  defs::message_received_handler_t const& messageReceivedHandler,
+                  eSendOption                             sendOption = eSendOption::nagleOn,
+                  size_t maxAllowedUnsentAsyncMessages               = MAX_UNSENT_ASYNC_MSG_COUNT,
+                  size_t sendPoolMsgSize                             = 0);
     /*! \brief Default virtual destructor. */
     ~TcpConnection() = default;
     /*!
@@ -143,13 +161,13 @@ public:
     bool Connect(const defs::connection_t& endPoint);
     /*! \brief Close this connection. */
     void CloseConnection();
-	/*!
+    /*!
      * \brief Apply the socket options must be called after successful connect
      *        (in client mode) or successful accept (in server mode).
      * \return success flag.
      */
     bool ApplySocketOptions(defs::connection_t const& endPoint);
-    /*! \brief Start asynchronously reading data when available. */
+    /*! \brief Start aysnchronously reading data when available. */
     void StartAsyncRead(defs::connection_t const& endPoint);
     /*!
      * \brief Send an asynchronous message.
@@ -163,7 +181,7 @@ public:
     /*!
      * \brief Send a synchronous message.
      * \param[in] message - Message buffer to send.
-     * \return True if sent successfully, false otherwise.
+     * \return True if sent successfuilly, false otherwise.
      */
     bool SendMessageSync(defs::char_buf_cspan_t message);
     /*!
@@ -228,7 +246,7 @@ private:
     /*!
      * \brief Write completion handler.
      * \param[in] error - Error state code.
-    * \param[in] bytesTransferred - Number of bytes sent.
+     * \param[in] bytesTransferred - Number of bytes sent.
      */
     void WriteCompleteOnStrand(const boost_sys::error_code& error, size_t bytesTransferred);
     /*!
@@ -264,16 +282,51 @@ private:
      * \param[in] message - Message to send.
      */
     bool AcquirePendingWrite(defs::char_buf_cspan_t message, PendingWrite& w);
+    /*!
+     * \brief Get the effective receive message buffer reservation.
+     */
+    size_t ReceiveMessageReserveSize() const;
+    /*!
+     * \brief Check whether the requested additional read would
+     * exceed the configured maximum message size or buffer limits.
+     */
+    bool IsReceiveSizeValid(size_t amountToRead) const;
+    /*!
+     * \brief Terminate the connection following a fatal
+     * receive error.
+     *      * Must only be called from the connection strand.
+     */
+    void AbortReceiveOnStrand();
+    /*! \brief Check callbacks are correct */
+    void CheckCallbacks();
+    /*!
+     * \brief Process the result of message validation and
+     * determine the next receive size.
+     *      * \param[in] numBytes - Number of remaining bytes reported
+     * by the message validation callback.
+     * \param[out] clearMsgBuf - Whether the accumulated message
+     * buffer should be cleared.
+     *      * \return Number of bytes to read next, or zero if
+     * reception must stop.
+     */
+    size_t ProcessMessageResult(size_t numBytes, bool& clearMsgBuf);
+    /*! \brief Helper for read complete to process received message */
+    size_t ProcessMessage(bool& clearMsgBuf);
+    /*! \brief Helper for read complete to process received message extended version */
+    size_t ProcessMessageEx(bool& clearMsgBuf);
+    /*!
+     * \brief Retrieve a span covering the valid received message bytes.
+     * \return Read-only span of the accumulated message.
+     */
+    defs::char_buf_cspan_t ReceivedMessage() const;
 
 private:
     /*! \brief Access mutex for thread safety. */
     mutable std::mutex m_mutex;
     /*! \brief Connection close event. */
-    threads::SyncEvent m_closedEvent;
-    /*! \brief Event to control connection request. */
-    threads::SyncEvent m_connectEvent;
-    /*! \brief Closing connection flag. */
-    bool m_closing{false};
+    SyncEvent m_closedEvent;
+    /*! \brief Atomic closing connection flag. */
+    std::atomic_bool m_closing{false};
     /*! \brief I/O service strand. */
     asio_compat::strand_t m_strand;
     /*! \brief Reference to TCP connections object. */
@@ -286,12 +339,14 @@ private:
     defs::message_received_handler_t m_messageReceivedHandler;
     /*! \brief Message received handler extended callback. */
     defs::message_received_handler_ex_t m_messageReceivedHandlerEx;
+    /*Extended callbacks flag*/
+    bool m_useExtendedCallbacks{false};
     /*! \brief Structure holding socket connection options and behavioural settings. */
     TcpConnSettings m_settings;
-    /*! \brief Socket receive buffer. */
-    std::array<char, DEFAULT_SMALL_RESERVED_SIZE> m_receiveBuffer;
     /*! \brief Message buffer. */
     defs::char_buffer_t m_messageBuffer;
+    /*! \brief Logical size of the accumulated received message. */
+    size_t m_messageSize{0};
     /*! \brief Unsent async message reservation counter (thread-safe). */
     std::atomic_size_t m_numUnsentAsyncMessages{0};
     /*! \brief Positions in message pool (LIFO). Protected by m_poolMutex. */
@@ -308,6 +363,8 @@ private:
     size_t m_nextConnectionId{0};
     /*! \brief Current  Connection counter */
     size_t m_currentConnectionId{0};
+    /*! \brief Event to control connection request. */
+    SyncEvent m_connectEvent;
     /*! \brief Connection end point details. */
     defs::connection_t m_endPoint;
     /*! \brief Atomic flag to make sure we only remove ourselves once. */

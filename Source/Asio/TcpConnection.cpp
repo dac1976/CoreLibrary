@@ -28,9 +28,12 @@
 #include "Asio/TcpConnections.h"
 #include <algorithm>
 #include <limits>
+#include <cstring>
+#include <ios>
+#include <stdexcept>
 #include <boost/bind.hpp>
-#if defined(USE_SOCKET_DEBUG)
 #include <boost/exception/all.hpp>
+#if defined(USE_SOCKET_DEBUG)
 #include "DebugLog/DebugLogging.h"
 #endif
 
@@ -59,20 +62,54 @@ TcpConnection::TcpConnection(asio_compat::io_service_t&                 ioServic
     , m_messageReceivedHandler{messageReceivedHandler}
     , m_messageReceivedHandlerEx{messageReceivedHandlerEx}
     , m_settings{settings}
-    , m_connectEvent(threads::eNotifyType::signalOneThread, threads::eResetCondition::manualReset,
-                     threads::eIntialCondition::notSignalled)
+    , m_connectEvent(eNotifyType::signalOneThread, eResetCondition::manualReset,
+                     eIntialCondition::notSignalled)
     , m_socket{ioService}
 {
+    CheckCallbacks();
+
     InitialiseMsgPool();
 
 #if defined(USE_SOCKET_DEBUG)
-    DEBUG_MESSAGE_EX_DEBUG("Reserving memory for receive buffer as: "
-                           << static_cast<int32_t>(DEFAULT_SMALL_RESERVED_SIZE)
-                           << " bytes, and accumulated message buffer as: "
-                           << static_cast<int32_t>(DEFAULT_LARGE_RESERVED_SIZE) << " bytes");
+    DEBUG_MESSAGE_EX_DEBUG("Reserving memory for accumulated message buffer as: "
+                           << ReceiveMessageReserveSize() << " bytes");
 #endif
 
-    m_messageBuffer.reserve(DEFAULT_LARGE_RESERVED_SIZE);
+    m_messageBuffer.reserve(ReceiveMessageReserveSize());
+}
+
+// [DEPRECATED]
+TcpConnection::TcpConnection(asio_compat::io_service_t&              ioService,
+                             const std::shared_ptr<TcpConnections>&  connections,
+                             size_t                                  minAmountToRead,
+                             const defs::check_bytes_left_to_read_t& checkBytesLeftToRead,
+                             const defs::message_received_handler_t& messageReceivedHandler,
+                             eSendOption sendOption, size_t maxAllowedUnsentAsyncMessages,
+                             size_t sendPoolMsgSize)
+    : m_closing{false}
+    , m_strand{asio_compat::make_strand(ioService)}
+    , m_connections{connections}
+    , m_checkBytesLeftToRead{checkBytesLeftToRead}
+    , m_messageReceivedHandler{messageReceivedHandler}
+    , m_connectEvent(eNotifyType::signalOneThread, eResetCondition::manualReset,
+                     eIntialCondition::notSignalled)
+    , m_socket{ioService}
+{
+    CheckCallbacks();
+
+    m_settings.minAmountToRead               = minAmountToRead;
+    m_settings.sendOption                    = sendOption;
+    m_settings.maxAllowedUnsentAsyncMessages = maxAllowedUnsentAsyncMessages;
+    m_settings.sendPoolMsgSize               = sendPoolMsgSize;
+
+    InitialiseMsgPool();
+
+#if defined(USE_SOCKET_DEBUG)
+    DEBUG_MESSAGE_EX_DEBUG("Reserving memory for accumulated message buffer as: "
+                           << ReceiveMessageReserveSize() << " bytes");
+#endif
+
+    m_messageBuffer.reserve(ReceiveMessageReserveSize());
 }
 
 boost_tcp_t::socket& TcpConnection::Socket()
@@ -182,11 +219,7 @@ void TcpConnection::CloseConnection()
     {
         std::lock_guard<std::mutex> lock{m_mutex};
 
-        // If we already initiated close, just wait for completion below.
-        if (!m_closing)
-        {
-            m_closing = true;
-        }
+        m_closing.store(true, std::memory_order_release);
 
         if (!m_socket.is_open())
         {
@@ -208,8 +241,10 @@ void TcpConnection::CloseConnection()
     m_closedEvent.Wait();
 }
 
-bool TcpConnection::ApplySocketOptions(defs::connection_t const& endPoint)
+bool TcpConnection::ApplySocketOptions(HGL_ARG_MAYBE_UNUSED defs::connection_t const& endPoint)
 {
+    HGL_UNUSED_ARG(endPoint)
+
     try
     {
         bool                  nagleOff = m_settings.sendOption == eSendOption::nagleOff;
@@ -273,8 +308,7 @@ bool TcpConnection::ApplySocketOptions(defs::connection_t const& endPoint)
 
 bool TcpConnection::IsClosing() const
 {
-    std::lock_guard<std::mutex> lock{m_mutex};
-    return m_closing;
+    return m_closing.load(std::memory_order_acquire);
 }
 
 void TcpConnection::ProcessCloseSocket()
@@ -349,15 +383,54 @@ void TcpConnection::StartAsyncRead(const defs::connection_t& endPoint)
 
 void TcpConnection::AsyncReadFromSocket(size_t amountToRead)
 {
-    // Wrap in strand just to be safe in case of multiple threads running the IO service.
-    boost_asio::async_read(m_socket,
-                           boost_asio::buffer(m_receiveBuffer.data(), amountToRead),
-                           asio_compat::wrap(m_strand,
-                                             boost::bind(&TcpConnection::ReadComplete,
-                                                         shared_from_this(),
-                                                         boost_placeholders::error,
-                                                         boost_placeholders::bytes_transferred,
-                                                         amountToRead)));
+    if (IsClosing())
+    {
+        return;
+    }
+
+    if (amountToRead == 0 || !IsReceiveSizeValid(amountToRead))
+    {
+#if defined(USE_SOCKET_DEBUG)
+        DEBUG_MESSAGE_EX_ERROR("Invalid receive size for: "
+                               << m_endPoint.first << ":" << m_endPoint.second
+                               << ", requested bytes: " << amountToRead
+                               << ", current message size: " << m_messageSize);
+#endif
+
+        AbortReceiveOnStrand();
+        return;
+    }
+
+    const auto requiredSize = m_messageSize + amountToRead;
+
+    try
+    {
+        // Grow the writable storage only when necessary.
+        // Existing elements are reused without zero-initialisation.
+        if (requiredSize > m_messageBuffer.size())
+        {
+            m_messageBuffer.resize(requiredSize);
+        }
+
+        boost_asio::async_read(
+            m_socket,
+            boost_asio::buffer(m_messageBuffer.data() + m_messageSize, amountToRead),
+            asio_compat::wrap(m_strand,
+                              boost::bind(&TcpConnection::ReadComplete,
+                                          shared_from_this(),
+                                          boost_placeholders::error,
+                                          boost_placeholders::bytes_transferred,
+                                          amountToRead)));
+    }
+    catch (...)
+    {
+#if defined(USE_SOCKET_DEBUG)
+        DEBUG_MESSAGE_EX_ERROR("Failed to initiate asynchronous read, for: "
+                               << m_endPoint.first << ":" << m_endPoint.second);
+#endif
+
+        AbortReceiveOnStrand();
+    }
 }
 
 void TcpConnection::ReadComplete(const boost_sys::error_code& error, size_t bytesReceived,
@@ -370,9 +443,11 @@ void TcpConnection::ReadComplete(const boost_sys::error_code& error, size_t byte
     {
 #if defined(USE_SOCKET_DEBUG)
         DEBUG_MESSAGE_EX_ERROR("Error in ReadComplete, error: "
-                               << error.message() << ", will safely self-destruct, for: "
+                               << error.message() << ", " << error.category().name() << ", "
+                               << error.value() << ", will safely self-destruct, for: "
                                << m_endPoint.first << ":" << m_endPoint.second);
 #endif
+
         DestroySelf();
         return;
     }
@@ -380,76 +455,30 @@ void TcpConnection::ReadComplete(const boost_sys::error_code& error, size_t byte
     if (bytesReceived != bytesExpected)
     {
 #if defined(USE_SOCKET_DEBUG)
-        DEBUG_MESSAGE_EX_WARNING("Warning in ReadComplete, bytesReceived != bytesExpected, will "
+        DEBUG_MESSAGE_EX_WARNING("Warning in ReadComplete, "
+                                 "bytesReceived != bytesExpected, will "
                                  "reset read buffers and try to read again, for: "
                                  << m_endPoint.first << ":" << m_endPoint.second);
 #endif
+
         numBytes    = m_settings.minAmountToRead;
         clearMsgBuf = true;
     }
     else
     {
+        // The requested bytes have been successfully received.
+        // Extend the logical message size.
+        m_messageSize += bytesReceived;
+
         try
         {
-            // The buffer copying below has been optimised for performance
-            // after evaluating various possible mechanisms and is a few
-            // orders of magnitude faster than the original iterator plus
-            // back_inserter solution.
-            auto const currentSize = m_messageBuffer.size();
-            m_messageBuffer.resize(currentSize + bytesReceived);
-
-            auto dataWritePos = m_messageBuffer.data() + currentSize;
-            std::copy(m_receiveBuffer.data(), m_receiveBuffer.data() + bytesReceived, dataWritePos);
-
-            if (m_checkBytesLeftToReadEx)
+            if (m_useExtendedCallbacks)
             {
-                numBytes =
-                    m_checkBytesLeftToReadEx(m_messageBuffer,
-                                             m_socket.remote_endpoint().address().to_string(),
-                                             m_socket.remote_endpoint().port());
+                numBytes = ProcessMessageEx(clearMsgBuf);
             }
             else
             {
-                if (m_checkBytesLeftToRead)
-                {
-                    numBytes = m_checkBytesLeftToRead(m_messageBuffer);
-                }
-            }
-
-            if (numBytes == 0)
-            {
-                // Ideally only one of m_messageReceivedHandler or m_messageReceivedHandlerEx should
-                // be defined at any one time.
-
-                if (m_messageReceivedHandlerEx)
-                {
-                    m_messageReceivedHandlerEx(m_messageBuffer,
-                                               m_socket.remote_endpoint().address().to_string(),
-                                               m_socket.remote_endpoint().port());
-                }
-                else
-                {
-                    if (m_messageReceivedHandler)
-                    {
-                        m_messageReceivedHandler(m_messageBuffer);
-                    }
-                }
-
-                numBytes    = m_settings.minAmountToRead;
-                clearMsgBuf = true;
-            }
-            else if (std::numeric_limits<size_t>::max() == numBytes)
-            {
-                // We have a problem.
-                numBytes    = m_settings.minAmountToRead;
-                clearMsgBuf = true;
-            }
-            else
-            {
-                // We do not want to ever reallocate the m_receiveBuffer beyond its initial
-                // size, as this would cause a significant performance hit. We will always
-                // read in up to DEFAULT_SMALL_RESERVED_SIZE chunks.
-                numBytes = std::min(numBytes, static_cast<size_t>(DEFAULT_SMALL_RESERVED_SIZE));
+                numBytes = ProcessMessage(clearMsgBuf);
             }
         }
         catch (...)
@@ -459,6 +488,7 @@ void TcpConnection::ReadComplete(const boost_sys::error_code& error, size_t byte
                                    << boost::current_exception_diagnostic_information()
                                    << ", for: " << m_endPoint.first << ":" << m_endPoint.second);
 #endif
+
             numBytes    = m_settings.minAmountToRead;
             clearMsgBuf = true;
         }
@@ -466,15 +496,25 @@ void TcpConnection::ReadComplete(const boost_sys::error_code& error, size_t byte
 
     if (clearMsgBuf)
     {
-        if (m_messageBuffer.capacity() > DEFAULT_LARGE_RESERVED_SIZE)
+        // Reset the logical message size without clearing
+        // the underlying writable storage.
+        m_messageSize = 0;
+
+        const auto reserveSize = ReceiveMessageReserveSize();
+
+        if (m_messageBuffer.capacity() > reserveSize)
         {
-            defs::char_buffer_t tmp;
-            tmp.reserve(DEFAULT_LARGE_RESERVED_SIZE);
-            m_messageBuffer.swap(tmp);
-        }
-        else
-        {
-            m_messageBuffer.clear();
+            try
+            {
+                defs::char_buffer_t tmp;
+                tmp.reserve(reserveSize);
+                m_messageBuffer.swap(tmp);
+            }
+            catch (...)
+            {
+                // Reclaiming excess capacity is an optimisation.
+                // If allocation fails, retain the existing buffer.
+            }
         }
     }
 
@@ -482,13 +522,10 @@ void TcpConnection::ReadComplete(const boost_sys::error_code& error, size_t byte
     {
         if (!IsClosing())
         {
-            // We dispatch instead of post as we are already with a strand protected posted
-            // branch of execution, so dispatch will be faster and still safe.
             asio_compat::dispatch(
                 m_strand,
                 boost::bind(&TcpConnection::AsyncReadFromSocket, shared_from_this(), numBytes));
         }
-        // else: closing -> don't schedule further reads
     }
 }
 
@@ -649,10 +686,10 @@ void TcpConnection::DoAsyncWriteOnStrand(const PendingWrite& w)
     }
 }
 
-void TcpConnection::WriteCompleteOnStrand(const boost_sys::error_code&    error,
-                                          CORELIB_ARG_MAYBE_UNUSED size_t bytesTransferred)
+void TcpConnection::WriteCompleteOnStrand(const boost_sys::error_code& error,
+                                          HGL_ARG_MAYBE_UNUSED size_t  bytesTransferred)
 {
-    CORELIB_UNUSED_ARG(bytesTransferred)
+    HGL_UNUSED_ARG(bytesTransferred)
 
     if (m_pendingWrites.empty())
     {
@@ -671,7 +708,8 @@ void TcpConnection::WriteCompleteOnStrand(const boost_sys::error_code&    error,
     {
 #if defined(USE_SOCKET_DEBUG)
         DEBUG_MESSAGE_EX_ERROR("Error detected in async_write completion handler, error: "
-                               << error.message() << ", will safely destroy self, for: "
+                               << error.message() << ", " << error.category().name() << ", "
+                               << error.value() << ", will safely destroy self, for: "
                                << m_endPoint.first << ":" << m_endPoint.second);
 #endif
         // Drain anything still queued so counters/pool slots don't leak.
@@ -882,6 +920,155 @@ bool TcpConnection::AcquirePendingWrite(defs::char_buf_cspan_t message, PendingW
     }
 
     return true;
+}
+
+size_t TcpConnection::ReceiveMessageReserveSize() const
+{
+    const auto reserveSize = m_settings.recvMessageReserveSize;
+    const auto maxSize     = m_settings.maxMessageSize;
+
+    return maxSize == 0 ? reserveSize : std::min(reserveSize, maxSize);
+}
+
+bool TcpConnection::IsReceiveSizeValid(size_t amountToRead) const
+{
+    const auto currentSize = m_messageSize;
+    const auto maxSize     = m_settings.maxMessageSize;
+
+    if (amountToRead > m_messageBuffer.max_size() - currentSize)
+    {
+        return false;
+    }
+
+    if (maxSize != 0)
+    {
+        if (currentSize > maxSize)
+        {
+            return false;
+        }
+
+        if (amountToRead > maxSize - currentSize)
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+void TcpConnection::AbortReceiveOnStrand()
+{
+    m_closing.store(true, std::memory_order_release);
+
+    ProcessCloseSocket();
+}
+
+void TcpConnection::CheckCallbacks()
+{
+    const bool hasStandardCheck   = static_cast<bool>(m_checkBytesLeftToRead);
+    const bool hasStandardHandler = static_cast<bool>(m_messageReceivedHandler);
+    const bool hasExtendedCheck   = static_cast<bool>(m_checkBytesLeftToReadEx);
+    const bool hasExtendedHandler = static_cast<bool>(m_messageReceivedHandlerEx);
+    const bool standardCallbacks  = hasStandardCheck || hasStandardHandler;
+    const bool extendedCallbacks  = hasExtendedCheck || hasExtendedHandler;
+
+    if (standardCallbacks && extendedCallbacks)
+    {
+        BOOST_THROW_EXCEPTION(std::invalid_argument("Standard and extended receive callbacks "
+                                                    "cannot be mixed"));
+    }
+
+    if (standardCallbacks)
+    {
+        if (!hasStandardCheck || !hasStandardHandler)
+        {
+            BOOST_THROW_EXCEPTION(std::invalid_argument("Both standard receive callbacks "
+                                                        "must be supplied"));
+        }
+
+        m_useExtendedCallbacks = false;
+    }
+    else if (extendedCallbacks)
+    {
+        if (!hasExtendedCheck || !hasExtendedHandler)
+        {
+            BOOST_THROW_EXCEPTION(std::invalid_argument("Both extended receive callbacks "
+                                                        "must be supplied"));
+        }
+
+        m_useExtendedCallbacks = true;
+    }
+    else
+    {
+        BOOST_THROW_EXCEPTION(std::invalid_argument("A complete pair of receive callbacks "
+                                                    "must be supplied"));
+    }
+}
+
+size_t TcpConnection::ProcessMessageResult(size_t numBytes, bool& clearMsgBuf)
+{
+    if (numBytes == 0 || numBytes == std::numeric_limits<size_t>::max())
+    {
+        // Complete message or invalid message/framing error.
+        clearMsgBuf = true;
+
+        return m_settings.minAmountToRead;
+    }
+
+    // Validate the complete remaining message size before
+    // applying the maximum individual read chunk size.
+    if (!IsReceiveSizeValid(numBytes))
+    {
+#if defined(USE_SOCKET_DEBUG)
+        DEBUG_MESSAGE_EX_ERROR("Received message exceeds permitted size, for: "
+                               << m_endPoint.first << ":" << m_endPoint.second
+                               << ", current message size: " << m_messageSize
+                               << ", remaining bytes: " << numBytes
+                               << ", maximum message size: " << m_settings.maxMessageSize);
+#endif
+
+        AbortReceiveOnStrand();
+
+        return 0;
+    }
+
+    if (m_settings.maxReadChunkSize != 0)
+    {
+        numBytes = std::min(numBytes, m_settings.maxReadChunkSize);
+    }
+
+    return numBytes;
+}
+
+size_t TcpConnection::ProcessMessage(bool& clearMsgBuf)
+{
+    const auto message  = ReceivedMessage();
+    const auto numBytes = m_checkBytesLeftToRead(message);
+
+    if (numBytes == 0)
+    {
+        m_messageReceivedHandler(message);
+    }
+
+    return ProcessMessageResult(numBytes, clearMsgBuf);
+}
+
+size_t TcpConnection::ProcessMessageEx(bool& clearMsgBuf)
+{
+    const auto message  = ReceivedMessage();
+    const auto numBytes = m_checkBytesLeftToReadEx(message, m_endPoint.first, m_endPoint.second);
+
+    if (numBytes == 0)
+    {
+        m_messageReceivedHandlerEx(message, m_endPoint.first, m_endPoint.second);
+    }
+
+    return ProcessMessageResult(numBytes, clearMsgBuf);
+}
+
+defs::char_buf_cspan_t TcpConnection::ReceivedMessage() const
+{
+    return defs::char_buf_cspan_t{m_messageBuffer.data(), m_messageSize};
 }
 
 } // namespace tcp
