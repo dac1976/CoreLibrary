@@ -30,8 +30,8 @@
 #include <type_traits>
 #include <cstddef>
 #include <algorithm>
-#include "asio/AsioDefines.h"
-#include "Concurrency/cpp11/MutexHelpers.hpp"
+#include "AsioDefines.h"
+#include "Threads/MutexHelpers.hpp"
 
 namespace core_lib
 {

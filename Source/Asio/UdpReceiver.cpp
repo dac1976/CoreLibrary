@@ -79,6 +79,7 @@ struct UdpReceiver::ReceiveState
     const uint16_t    m_listenPort;
     const std::string m_listenAddress;
 
+
     defs::check_bytes_left_to_read_t    m_checkBytesLeftToRead;
     defs::check_bytes_left_to_read_ex_t m_checkBytesLeftToReadEx;
     defs::message_received_handler_t    m_messageReceivedHandler;
@@ -119,7 +120,7 @@ UdpReceiver::UdpReceiver(uint16_t listenPort,
                     std::string_view listenAddress,
                     defs::message_received_handler_ex_t const& messageReceivedHandlerEx,
                     defs::check_bytes_left_to_read_ex_t const& checkBytesLeftToReadEx)
-    : m_ioThreadGroup{new IoServiceThreadGroup(1)}
+    : m_ioThreadGroup{new IoContextThreadGroup(1)}
     // One worker is sufficient because the receiver handles one datagram at a time.
     , m_state{std::make_shared<ReceiveState>(
           m_ioThreadGroup->IoService(), listenPort, listenAddress, checkBytesLeftToRead,

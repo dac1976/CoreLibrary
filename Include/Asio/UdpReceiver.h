@@ -49,7 +49,7 @@ namespace udp
 class CORE_LIBRARY_DLL_SHARED_API UdpReceiver final
 {
 	struct ReceiveState;
-	
+
 public:
     /*! \brief Default constructor - deleted. */
     UdpReceiver() = delete;
@@ -178,7 +178,7 @@ private:
 private:
     // Declare the owned thread group before m_state so the context
     // outlives the socket and strand.
-    std::unique_ptr<IoServiceThreadGroup> m_ioThreadGroup{};
+    std::unique_ptr<IoContextThreadGroup> m_ioThreadGroup{};
     std::shared_ptr<ReceiveState>         m_state;
 };
 
