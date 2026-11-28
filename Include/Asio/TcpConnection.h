@@ -324,7 +324,7 @@ private:
     /*! \brief Access mutex for thread safety. */
     mutable std::mutex m_mutex;
     /*! \brief Connection close event. */
-    SyncEvent m_closedEvent;
+    threads::SyncEvent m_closedEvent;
     /*! \brief Atomic closing connection flag. */
     std::atomic_bool m_closing{false};
     /*! \brief I/O service strand. */
@@ -364,7 +364,7 @@ private:
     /*! \brief Current  Connection counter */
     size_t m_currentConnectionId{0};
     /*! \brief Event to control connection request. */
-    SyncEvent m_connectEvent;
+    threads::SyncEvent m_connectEvent;
     /*! \brief Connection end point details. */
     defs::connection_t m_endPoint;
     /*! \brief Atomic flag to make sure we only remove ourselves once. */

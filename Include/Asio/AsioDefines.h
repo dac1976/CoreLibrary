@@ -525,9 +525,14 @@ using char_buffer_t = std::vector<char>;
 
 /*! \brief Typedef to char buffer span - mutable */
 using char_buf_span_t = std::span<char>;
-
 /*! \brief Typedef to char buffer span - const */
 using char_buf_cspan_t = std::span<const char>;
+/*! \brief Typedef to uint8_t buffer span - mutable */
+using uchar_buf_span_t = std::span<uint8_t>;
+/*! \brief Typedef to uint8_t buffer span - const */
+using uchar_buf_cspan_t = std::span<const uint8_t>;
+/*! \brief Typedef to string_view */
+using str_arg_t = std::string_view;
 
 /*! \brief Template class to act as a generic wrapper around a received message for a given header
  * type. */

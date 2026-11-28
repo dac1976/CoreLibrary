@@ -62,8 +62,8 @@ TcpConnection::TcpConnection(asio_compat::io_service_t&                 ioServic
     , m_messageReceivedHandler{messageReceivedHandler}
     , m_messageReceivedHandlerEx{messageReceivedHandlerEx}
     , m_settings{settings}
-    , m_connectEvent(eNotifyType::signalOneThread, eResetCondition::manualReset,
-                     eIntialCondition::notSignalled)
+    , m_connectEvent(threads::eNotifyType::signalOneThread, threads::eResetCondition::manualReset,
+                   threads::eIntialCondition::notSignalled)
     , m_socket{ioService}
 {
     CheckCallbacks();
@@ -91,8 +91,8 @@ TcpConnection::TcpConnection(asio_compat::io_service_t&              ioService,
     , m_connections{connections}
     , m_checkBytesLeftToRead{checkBytesLeftToRead}
     , m_messageReceivedHandler{messageReceivedHandler}
-    , m_connectEvent(eNotifyType::signalOneThread, eResetCondition::manualReset,
-                     eIntialCondition::notSignalled)
+    , m_connectEvent(threads::eNotifyType::signalOneThread, threads::eResetCondition::manualReset,
+                   threads::eIntialCondition::notSignalled)
     , m_socket{ioService}
 {
     CheckCallbacks();
@@ -241,9 +241,9 @@ void TcpConnection::CloseConnection()
     m_closedEvent.Wait();
 }
 
-bool TcpConnection::ApplySocketOptions(HGL_ARG_MAYBE_UNUSED defs::connection_t const& endPoint)
+bool TcpConnection::ApplySocketOptions(CORELIB_ARG_MAYBE_UNUSED defs::connection_t const& endPoint)
 {
-    HGL_UNUSED_ARG(endPoint)
+    CORELIB_UNUSED_ARG(endPoint)
 
     try
     {
@@ -687,9 +687,9 @@ void TcpConnection::DoAsyncWriteOnStrand(const PendingWrite& w)
 }
 
 void TcpConnection::WriteCompleteOnStrand(const boost_sys::error_code& error,
-                                          HGL_ARG_MAYBE_UNUSED size_t  bytesTransferred)
+                                          CORELIB_ARG_MAYBE_UNUSED size_t  bytesTransferred)
 {
-    HGL_UNUSED_ARG(bytesTransferred)
+    CORELIB_UNUSED_ARG(bytesTransferred)
 
     if (m_pendingWrites.empty())
     {
