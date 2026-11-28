@@ -1,5 +1,7 @@
 # CoreLibrary #
 ## News ##
+2026/11/28 - Added PeriodicThread for performance sensitive use cases as an alternative to EventThread. Reworked UdpReceiver and MulticastReceiver for shutdown correctness and performance. Reworked parts of TcpConnection to remove unnecessary buffers and buffer copying and zeroing; these changes also improve performance. Moved ReceiveMessagePool into a new header and reworked with 2 implementations MessagePool and GenericMessagePool. The pools are optimised for performance and throughput.
+
 2026/04/23 - Now use new ManagedSingleton by default for DebugLog instead of Loki.
 
 2026/04/13 - Bumped version to v2.0.8, since v2.0.5 have reworked the ASIO network class MessageHandler message pool implementation and behaviour. Have also added a new ManagedSingleton class (2 variants - one older C++11 compilers and the other for C++14 or newer compilers). The longer term goal is to remove the all dependencies on Loki's singleton.
