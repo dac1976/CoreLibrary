@@ -131,6 +131,17 @@ public:
      * \return The listen address.
      */
     std::string ListenAddress() const;
+	
+	/*!
+     * \brief Get receive message pool statistics.
+     * \return Thread-safe snapshot of the receive pool statistics.
+     */
+    messages::MessagePoolStatistics GetRecvPoolStats() const;
+
+    /*!
+     * \brief Reset receive message pool statistics.
+     */
+    void ResetRecvPoolStats();
 
 private:
     /*! \brief Default message handler object of type asio::messages::MessageHandler. */

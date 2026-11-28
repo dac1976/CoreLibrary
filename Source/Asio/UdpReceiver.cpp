@@ -25,9 +25,15 @@
  */
 
 #include "Asio/UdpReceiver.h"
+#include <thread>
+#include <condition_variable>
+#include <mutex>
 #include <boost/bind.hpp>
-#if defined(USE_SOCKET_DEBUG)
+#include <array>
+#include <stdexcept>
+#include <boost/throw_exception.hpp>
 #include <boost/exception/all.hpp>
+#if defined(USE_SOCKET_DEBUG)
 #include "DebugLog/DebugLogging.h"
 #endif
 
@@ -41,11 +47,55 @@ namespace asio
 namespace udp
 {
 
-CONSTEXPR_ uint32_t CLOSE_WAIT_MS = 1000;
-
 // ****************************************************************************
 // 'class UdpReceiver' definition
 // ****************************************************************************
+struct UdpReceiver::ReceiveState
+{
+    struct ReceiveStorage
+    {
+        std::array<char, UDP_DATAGRAM_MAX_SIZE> m_receiveBuffer;
+        boost_udp_t::endpoint                   m_senderEndpoint;
+    };
+
+    ReceiveState(asio_compat::io_service_t& ioService, uint16_t listenPort,
+                 defs::str_arg_t                            listenAddress,
+                 const defs::check_bytes_left_to_read_t&    checkBytesLeftToRead,
+                 const defs::message_received_handler_t&    messageReceivedHandler,
+                 const defs::message_received_handler_ex_t& messageReceivedHandlerEx,
+                 const defs::check_bytes_left_to_read_ex_t& checkBytesLeftToReadEx)
+        : m_listenPort{listenPort}
+        , m_listenAddress{listenAddress}
+        , m_checkBytesLeftToRead{checkBytesLeftToRead}
+        , m_checkBytesLeftToReadEx{checkBytesLeftToReadEx}
+        , m_messageReceivedHandler{messageReceivedHandler}
+        , m_messageReceivedHandlerEx{messageReceivedHandlerEx}
+        , m_strand{asio_compat::make_strand(ioService)}
+        , m_socket{ioService}
+        , m_storage{std::make_shared<ReceiveStorage>()}
+    {
+    }
+
+    const uint16_t    m_listenPort;
+    const std::string m_listenAddress;
+
+    defs::check_bytes_left_to_read_t    m_checkBytesLeftToRead;
+    defs::check_bytes_left_to_read_ex_t m_checkBytesLeftToReadEx;
+    defs::message_received_handler_t    m_messageReceivedHandler;
+    defs::message_received_handler_ex_t m_messageReceivedHandlerEx;
+    bool                                m_useExtendedCallbacks{false};
+
+    std::mutex              m_shutdownMutex;
+    std::condition_variable m_callbackFinished;
+    bool                    m_closing{false};
+    bool                    m_callbackActive{false};
+    std::thread::id         m_callbackThreadId{};
+
+    asio_compat::strand_t           m_strand;
+    boost_udp_t::socket             m_socket;
+    std::shared_ptr<ReceiveStorage> m_storage;
+};
+
 UdpReceiver::UdpReceiver(asio_compat::io_service_t& ioService,
                     uint16_t listenPort,
 					defs::check_bytes_left_to_read_t const& checkBytesLeftToRead,
@@ -54,17 +104,11 @@ UdpReceiver::UdpReceiver(asio_compat::io_service_t& ioService,
 					std::string_view listenAddress,
 					defs::message_received_handler_ex_t const& messageReceivedHandlerEx,
 					defs::check_bytes_left_to_read_ex_t const& checkBytesLeftToReadEx)
-    : m_closeEvent(threads::eNotifyType::signalOneThread, threads::eResetCondition::manualReset,
-                 threads::eIntialCondition::notSignalled)
-    , m_strand(asio_compat::make_strand(ioService))
-    , m_listenPort{listenPort}
-    , m_listenAddress{listenAddress}
-    , m_checkBytesLeftToRead{checkBytesLeftToRead}
-    , m_checkBytesLeftToReadEx(checkBytesLeftToReadEx)
-    , m_messageReceivedHandler{messageReceivedHandler}
-    , m_messageReceivedHandlerEx(messageReceivedHandlerEx)
-    , m_socket{ioService}
+    : m_state{std::make_shared<ReceiveState>(ioService, listenPort, listenAddress,
+                                             checkBytesLeftToRead, messageReceivedHandler,
+                                             messageReceivedHandlerEx, checkBytesLeftToReadEx)}
 {
+    CheckCallbacks();
     CreateUdpSocket(receiveOptions, receiveBufferSize);
 }
 
@@ -75,203 +119,269 @@ UdpReceiver::UdpReceiver(uint16_t listenPort,
                     std::string_view listenAddress,
                     defs::message_received_handler_ex_t const& messageReceivedHandlerEx,
                     defs::check_bytes_left_to_read_ex_t const& checkBytesLeftToReadEx)
-    : m_closeEvent(threads::eNotifyType::signalOneThread, threads::eResetCondition::manualReset,
-                 threads::eIntialCondition::notSignalled)
-    , m_ioThreadGroup{new IoContextThreadGroup(1)}
-    // 1 thread is sufficient only receive one message at a time
-    , m_strand(asio_compat::make_strand(m_ioThreadGroup->IoService()))
-    , m_listenPort{listenPort}
-    , m_listenAddress{listenAddress}
-    , m_checkBytesLeftToRead{checkBytesLeftToRead}
-    , m_checkBytesLeftToReadEx(checkBytesLeftToReadEx)
-    , m_messageReceivedHandler{messageReceivedHandler}
-    , m_messageReceivedHandlerEx(messageReceivedHandlerEx)
-    , m_socket{m_ioThreadGroup->IoService()}
+    : m_ioThreadGroup{new IoServiceThreadGroup(1)}
+    // One worker is sufficient because the receiver handles one datagram at a time.
+    , m_state{std::make_shared<ReceiveState>(
+          m_ioThreadGroup->IoService(), listenPort, listenAddress, checkBytesLeftToRead,
+          messageReceivedHandler, messageReceivedHandlerEx, checkBytesLeftToReadEx)}
 {
+    CheckCallbacks();
     CreateUdpSocket(receiveOptions, receiveBufferSize);
 }
 
 UdpReceiver::~UdpReceiver()
 {
     CloseSocket();
+
+    if (m_ioThreadGroup)
+    {
+        m_ioThreadGroup->Stop();
+    }
 }
 
 uint16_t UdpReceiver::ListenPort() const
 {
-    return m_listenPort;
+    return m_state->m_listenPort;
 }
 
 std::string UdpReceiver::ListenAddress() const
 {
-    return m_listenAddress;
+    return m_state->m_listenAddress;
 }
 
 void UdpReceiver::CloseSocket()
 {
-    SetClosing(true);
+    auto&                 state = *m_state;
+    boost_sys::error_code ec;
 
-    if (!m_socket.is_open())
     {
-        return;
+        std::unique_lock<std::mutex> lock(state.m_shutdownMutex);
+
+        if (!state.m_closing)
+        {
+            state.m_closing = true;
+            state.m_socket.close(ec);
+        }
+
+        // If called from our own receive callback,
+        // do not wait for that callback to finish.
+        if (state.m_callbackThreadId != std::this_thread::get_id())
+        {
+            state.m_callbackFinished.wait(lock, [&state] { return !state.m_callbackActive; });
+        }
     }
 
-    try
-    {
-        m_socket.shutdown(m_socket.shutdown_both);
-    }
-    catch (...)
-    {
 #if defined(USE_SOCKET_DEBUG)
-        DEBUG_MESSAGE_EX_ERROR("Error shutting down sends and receives for socket, error: "
-                           << boost::current_exception_diagnostic_information());
-#endif
-        // Do nothing consume error.
-    }
-
-    try
+    if (ec)
     {
-        m_socket.close();
+        DEBUG_MESSAGE_EX_ERROR("Error closing socket, error reported: "
+                               << ec.message() << ", for connection: " << state.m_listenAddress
+                               << ":" << state.m_listenPort);
     }
-    catch (...)
-    {
-#if defined(USE_SOCKET_DEBUG)
-        DEBUG_MESSAGE_EX_ERROR(
-            "Error closing socket, error: " << boost::current_exception_diagnostic_information());
 #endif
-        // Do nothing consume error.
-    }
-
-    // Wait for socket to finish closing so we don't have a race
-    // condition in ReadComplete.
-
-    m_closeEvent.WaitForTime(CLOSE_WAIT_MS);
-    m_closeEvent.Reset();
 }
 
 void UdpReceiver::CreateUdpSocket(eUdpOption receiveOptions, size_t receiveBufferSize)
 {
-    m_socket.open(boost_udp_t::v4());
+    m_state->m_socket.open(boost_udp_t::v4());
 
     boost_udp_t::socket::reuse_address reuseAddrOption(receiveOptions == eUdpOption::broadcast);
-    m_socket.set_option(reuseAddrOption);
+    m_state->m_socket.set_option(reuseAddrOption);
 
     boost_asio::socket_base::receive_buffer_size receiveBufOption(
         static_cast<int>(receiveBufferSize));
-    m_socket.set_option(receiveBufOption);
+    m_state->m_socket.set_option(receiveBufOption);
 
     auto receiveEndpoint =
-        m_listenAddress.empty()
-            ? boost_udp_t::endpoint(boost_udp_t::v4(), m_listenPort)
-            : boost_udp_t::endpoint(asio_compat::make_address(m_listenAddress), m_listenPort);
+        m_state->m_listenAddress.empty()
+            ? boost_udp_t::endpoint(boost_udp_t::v4(), m_state->m_listenPort)
+            : boost_udp_t::endpoint(asio_compat::make_address(m_state->m_listenAddress),
+                                    m_state->m_listenPort);
 
-    m_socket.bind(receiveEndpoint);
+    m_state->m_socket.bind(receiveEndpoint);
 
-    StartAsyncRead();
+    StartAsyncRead(m_state);
 }
 
-void UdpReceiver::StartAsyncRead()
+void UdpReceiver::StartAsyncRead(const std::shared_ptr<ReceiveState>& state)
 {
-    // This won't be expensive to resize as we initially sized it in constructor.
-    // We need to set back to full datagram size again after a read because we always
-    // clear the buffer down after a read.
-    m_socket.async_receive_from(
-        boost_asio::buffer(m_receiveBuffer.data(), m_receiveBuffer.size()),
-        m_senderEndpoint,
-        asio_compat::wrap(m_strand,
-                          boost::bind(&UdpReceiver::ReadComplete,
-                                      this,
-                                      boost_placeholders::error,
-                                      boost_placeholders::bytes_transferred)));
-}
-
-void UdpReceiver::ReadComplete(const boost_sys::error_code& error, size_t bytesReceived)
-{
-    if (error)
+    std::lock_guard<std::mutex> lock(state->m_shutdownMutex);
+    if (state->m_closing)
     {
-#if defined(USE_SOCKET_DEBUG)
-        DEBUG_MESSAGE_EX_ERROR("ReadComplete called but error reported: "
-                               << error.message() << ", on connection: " << m_listenAddress << ":"
-                               << m_listenPort);
-#endif
+        return;
+    }
 
-        if (Closing())
+    const auto                        storage = state->m_storage;
+    const std::weak_ptr<ReceiveState> weakState{state};
+
+    state->m_socket.async_receive_from(
+        boost_asio::buffer(storage->m_receiveBuffer.data(), storage->m_receiveBuffer.size()),
+        storage->m_senderEndpoint,
+        asio_compat::wrap(
+            state->m_strand,
+            [weakState, storage](const boost_sys::error_code& error, size_t bytesReceived)
+            {
+                // Retain the buffer and sender endpoint for this operation.
+                (void)storage;
+
+                if (auto activeState = weakState.lock())
+                {
+                    ReadComplete(activeState, error, bytesReceived);
+                }
+            }));
+}
+
+void UdpReceiver::ReadComplete(const std::shared_ptr<ReceiveState>& state,
+                               const boost_sys::error_code& error, size_t bytesReceived)
+{
+    {
+        std::lock_guard<std::mutex> lock(state->m_shutdownMutex);
+        if (state->m_closing)
         {
-            m_closeEvent.Signal();
+            return;
         }
 
-        // This will be because we are closing our socket.
-        return;
+        if (error)
+        {
+#if defined(USE_SOCKET_DEBUG)
+            DEBUG_MESSAGE_EX_ERROR("ReadComplete called but error reported: "
+                                   << error.message() << ", on connection: "
+                                   << state->m_listenAddress << ":" << state->m_listenPort);
+#endif
+
+            return;
+        }
+
+        state->m_callbackActive   = true;
+        state->m_callbackThreadId = std::this_thread::get_id();
+    }
+
+    struct CallbackScope
+    {
+        ReceiveState& state;
+
+        ~CallbackScope()
+        {
+            {
+                std::lock_guard<std::mutex> lock(state.m_shutdownMutex);
+
+                state.m_callbackActive   = false;
+                state.m_callbackThreadId = {};
+            }
+
+            state.m_callbackFinished.notify_all();
+        }
+    };
+
+    const auto canDispatch = [&state]
+    {
+        std::lock_guard<std::mutex> lock(state->m_shutdownMutex);
+        return !state->m_closing;
+    };
+
+    {
+        CallbackScope callbackScope{*state};
+
+        try
+        {
+            const auto&                  storage = *state->m_storage;
+            const defs::char_buf_cspan_t receivedData{storage.m_receiveBuffer.data(),
+                                                      bytesReceived};
+
+            if (state->m_useExtendedCallbacks)
+            {
+                const auto senderAddress = storage.m_senderEndpoint.address().to_string();
+                const auto senderPort    = storage.m_senderEndpoint.port();
+
+                if (state->m_checkBytesLeftToReadEx(receivedData, senderAddress, senderPort) == 0 &&
+                    canDispatch())
+                {
+                    state->m_messageReceivedHandlerEx(receivedData, senderAddress, senderPort);
+                }
+            }
+            else if (state->m_checkBytesLeftToRead(receivedData) == 0 && canDispatch())
+            {
+                state->m_messageReceivedHandler(receivedData);
+            }
+        }
+        catch (...)
+        {
+#if defined(USE_SOCKET_DEBUG)
+            DEBUG_MESSAGE_EX_ERROR("Error in ReadComplete, error: "
+                                   << boost::current_exception_diagnostic_information()
+                                   << ", on connection: " << state->m_listenAddress << ":"
+                                   << state->m_listenPort);
+#endif
+        }
     }
 
     try
     {
-        // NOTE: Boost UDP sockets only ever give complete datagrams
-        // to user level code so we do not need to handle partial reads
-        // from the socket like we have to do with TCP. No need for double
-        // buffering like we need for TCP version.
-        //
-        // Initially before read we pass the socket the receive buffer at max
-        // datagram size. Need to efficiently truncate the receive buffer to
-        // actual num bytes received.
-        defs::char_buf_cspan_t receivedData{m_receiveBuffer.data(), bytesReceived};
-        size_t numBytesLeft = 0;
-
-        if (m_checkBytesLeftToReadEx)
-        {
-            numBytesLeft = m_checkBytesLeftToReadEx(
-                receivedData, m_senderEndpoint.address().to_string(), m_senderEndpoint.port());
-        }
-        else
-        {
-            if (m_checkBytesLeftToRead)
-            {
-                numBytesLeft = m_checkBytesLeftToRead(receivedData);
-            }
-        }
-
-        if (numBytesLeft == 0)
-        {
-            // Ideally only one of m_messageReceivedHandler or m_messageReceivedHandlerEx should
-            // be defined at any one time.
-
-            if (m_messageReceivedHandlerEx)
-            {
-                m_messageReceivedHandlerEx(receivedData,
-                                           m_senderEndpoint.address().to_string(),
-                                           m_senderEndpoint.port());
-            }
-            else
-            {
-                if (m_messageReceivedHandler)
-                {
-                    m_messageReceivedHandler(receivedData);
-                }
-            }
-        }
+        StartAsyncRead(state);
     }
     catch (...)
     {
+        {
+            std::lock_guard<std::mutex> lock(state->m_shutdownMutex);
+
+            if (!state->m_closing)
+            {
+                state->m_closing = true;
+
+                boost_sys::error_code ec;
+                state->m_socket.close(ec);
+            }
+        }
+
 #if defined(USE_SOCKET_DEBUG)
-        DEBUG_MESSAGE_EX_ERROR(
-            "Error in ReadComplete, error: " << boost::current_exception_diagnostic_information());
+        DEBUG_MESSAGE_EX_ERROR("Failed to rearm asynchronous receive, error: "
+                               << boost::current_exception_diagnostic_information()
+                               << ", on connection: " << state->m_listenAddress << ":"
+                               << state->m_listenPort);
 #endif
     }
-
-    StartAsyncRead();
 }
 
-bool UdpReceiver::Closing() const NO_EXCEPT_
+void UdpReceiver::CheckCallbacks()
 {
-    std::lock_guard<std::mutex> lock(m_closingMutex);
+    const bool hasStandardCheck   = static_cast<bool>(m_state->m_checkBytesLeftToRead);
+    const bool hasStandardHandler = static_cast<bool>(m_state->m_messageReceivedHandler);
+    const bool hasExtendedCheck   = static_cast<bool>(m_state->m_checkBytesLeftToReadEx);
+    const bool hasExtendedHandler = static_cast<bool>(m_state->m_messageReceivedHandlerEx);
+    const bool standardCallbacks  = hasStandardCheck || hasStandardHandler;
+    const bool extendedCallbacks  = hasExtendedCheck || hasExtendedHandler;
 
-    return m_closing;
-}
+    if (standardCallbacks && extendedCallbacks)
+    {
+        BOOST_THROW_EXCEPTION(std::invalid_argument("Standard and extended receive callbacks "
+                                                    "cannot be mixed"));
+    }
 
-void UdpReceiver::SetClosing(bool close) NO_EXCEPT_
-{
-    std::lock_guard<std::mutex> lock(m_closingMutex);
+    if (standardCallbacks)
+    {
+        if (!hasStandardCheck || !hasStandardHandler)
+        {
+            BOOST_THROW_EXCEPTION(std::invalid_argument("Both standard receive callbacks "
+                                                        "must be supplied"));
+        }
 
-    m_closing = close;
+        m_state->m_useExtendedCallbacks = false;
+    }
+    else if (extendedCallbacks)
+    {
+        if (!hasExtendedCheck || !hasExtendedHandler)
+        {
+            BOOST_THROW_EXCEPTION(std::invalid_argument("Both extended receive callbacks "
+                                                        "must be supplied"));
+        }
+
+        m_state->m_useExtendedCallbacks = true;
+    }
+    else
+    {
+        BOOST_THROW_EXCEPTION(std::invalid_argument("A complete pair of receive callbacks "
+                                                    "must be supplied"));
+    }
 }
 
 } // namespace udp

@@ -96,6 +96,16 @@ std::string SimpleUdpReceiver::ListenAddress() const
     return m_udpReceiver.ListenAddress();
 }
 
+messages::MessagePoolStatistics SimpleUdpReceiver::GetRecvPoolStats() const
+{
+    return m_messageHandler.GetMessagePoolStats();
+}
+
+void SimpleUdpReceiver::ResetRecvPoolStats()
+{
+    m_messageHandler.ResetMessagePoolStats();
+}
+
 } // namespace udp
 } // namespace asio
 } // namespace core_lib

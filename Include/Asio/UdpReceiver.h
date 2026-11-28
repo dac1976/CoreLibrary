@@ -27,10 +27,9 @@
 #ifndef UDPRECEIVER
 #define UDPRECEIVER
 
-#include <mutex>
-#include <array>
+#include <memory>
+#include "AsioDefines.h"
 #include "IoContextThreadGroup.h"
-#include "Threads/SyncEvent.h"
 
 /*! \brief The core_lib namespace. */
 namespace core_lib
@@ -49,6 +48,8 @@ namespace udp
  */
 class CORE_LIBRARY_DLL_SHARED_API UdpReceiver final
 {
+	struct ReceiveState;
+	
 public:
     /*! \brief Default constructor - deleted. */
     UdpReceiver() = delete;
@@ -141,7 +142,18 @@ public:
      */
     std::string ListenAddress() const;
 
-    /*! \brief Close the socket. */
+    /*!
+     * \brief Close the socket and stop receiving datagrams.
+     * When called from outside a receive callback, waits for
+     * any active receive callback to finish before returning.
+     * When called from within this receiver's own receive
+     * callback, closes the socket without waiting for the
+     * current callback to finish.
+     * This operation is idempotent.
+     *
+     * \note The receiver must not be destroyed from within
+     * its own receive callback.
+     */
     void CloseSocket();
 
 private:
@@ -151,51 +163,23 @@ private:
      * \param[in] receiveBufferSize - Receive buffer size.
      */
     void CreateUdpSocket(eUdpOption receiveOptions, size_t receiveBufferSize);
-    /*! \brief Start asynchronous read. */
-    void StartAsyncRead();
+     /*! \brief Start asynchronous read. */
+    static void StartAsyncRead(const std::shared_ptr<ReceiveState>& state);
     /*!
      * \brief Read completion handler.
      * \param[in] error - Error code if one has happened.
      * \param[in] bytesReceived - Number of bytes received.
      */
-    void ReadComplete(const boost_sys::error_code& error, size_t bytesReceived);
-    /*! \brief Are we closing. */
-    bool Closing() const NO_EXCEPT_;
-    /*!
-     * \brief Set closing.
-     * \param[in] close - True or false to set if closing.
-     */
-    void SetClosing(bool close) NO_EXCEPT_;
+    static void ReadComplete(const std::shared_ptr<ReceiveState>& state,
+                             const boost_sys::error_code& error, size_t bytesReceived);
+    /*! \brief Check callbacks are correct*/
+    void CheckCallbacks();
 
 private:
-    /*! \brief Mutex to protect shutdown of receiver. */
-    mutable std::mutex m_closingMutex;
-    /*! \brief Flag to show were are closing socket. */
-    bool m_closing{false};
-    /*! \brief Close event. */
-    threads::SyncEvent m_closeEvent;
-    /*! \brief I/O service thread group. */
-    std::unique_ptr<IoContextThreadGroup> m_ioThreadGroup{};
-    /*! \brief I/O service strand. */
-    asio_compat::strand_t m_strand;
-    /*! \brief Receiver listen port. */
-    uint16_t m_listenPort{0};
-    /*! \brief Receiver listen address. */
-    std::string m_listenAddress{};
-    /*! \brief Callback to check number of bytes left to read. */
-    defs::check_bytes_left_to_read_t m_checkBytesLeftToRead;
-    /*! \brief Callback to check number of bytes left to read. */
-    defs::check_bytes_left_to_read_ex_t m_checkBytesLeftToReadEx;
-    /*! \brief Callback to handle received message. */
-    defs::message_received_handler_t m_messageReceivedHandler;
-    /*! \brief Callback to pass endpoint details to message handler. */
-    defs::message_received_handler_ex_t m_messageReceivedHandlerEx;
-    /*! \brief Socket receive buffer. */
-    std::array<char, UDP_DATAGRAM_MAX_SIZE> m_receiveBuffer;
-    /*! \brief Sender end-point. */
-    boost_udp_t::endpoint m_senderEndpoint;
-    /*! \brief UDP socket. */
-    boost_udp_t::socket m_socket;
+    // Declare the owned thread group before m_state so the context
+    // outlives the socket and strand.
+    std::unique_ptr<IoServiceThreadGroup> m_ioThreadGroup{};
+    std::shared_ptr<ReceiveState>         m_state;
 };
 
 } // namespace udp

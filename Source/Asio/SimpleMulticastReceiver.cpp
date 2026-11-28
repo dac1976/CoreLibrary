@@ -94,6 +94,16 @@ std::string SimpleMulticastReceiver::InterfaceAddress() const
     return m_mcastReceiver.InterfaceAddress();
 }
 
+messages::MessagePoolStatistics SimpleMulticastReceiver::GetRecvPoolStats() const
+{
+    return m_messageHandler.GetMessagePoolStats();
+}
+
+void SimpleMulticastReceiver::ResetRecvPoolStats()
+{
+    m_messageHandler.ResetMessagePoolStats();
+}
+
 } // namespace udp
 } // namespace asio
 } // namespace core_lib
