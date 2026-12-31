@@ -127,6 +127,7 @@ add_executable(
   test.pb.cc
   tst_ManagedSingleton.cpp
   tst_AsioTest.cpp
+  tst_MessagePool.cpp
   tst_CsvGridTest.cpp
   tst_DebugLogTest.cpp
   tst_FileUtilsTest.cpp

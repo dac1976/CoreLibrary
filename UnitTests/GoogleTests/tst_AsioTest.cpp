@@ -1336,6 +1336,52 @@ TEST(AsioTest, testCase_TestSimpleSync)
     EXPECT_TRUE(respAddress == serverConn);
 }
 
+TEST(AsioTest, testCase_TestSimpleSync_AltSettings)
+{
+    SimpleTcpSettings settings;
+    settings.connSettings.recvBufferSize         = 8 * 1024 * 1024;
+    settings.connSettings.maxMessageSize         = 1024 * 1024;
+    settings.connSettings.recvMessageReserveSize = 1024 * 1024;
+    settings.connSettings.maxReadChunkSize       = 0;
+
+    MessageDispatcher serverDispatcher;
+    SimpleTcpServer   server(
+        22222,
+        std::bind(&MessageDispatcher::DispatchMessage, &serverDispatcher, std::placeholders::_1),
+        settings);
+
+    connection_t      serverConn = std::make_pair("127.0.0.1", 22222);
+    MessageDispatcher clientDispatcher;
+    SimpleTcpClient   client(
+        serverConn,
+        std::bind(&MessageDispatcher::DispatchMessage, &clientDispatcher, std::placeholders::_1),
+        settings);
+
+    MyMessage messageToSend;
+    messageToSend.FillMessage();
+
+    EXPECT_TRUE(client.SendMessageToServerSync(666, messageToSend) == true);
+    serverDispatcher.WaitForMessage(3000);
+
+    MyMessage receivedMessage = serverDispatcher.Message();
+    EXPECT_TRUE(receivedMessage == messageToSend);
+
+    MessageHeader  header = serverDispatcher.Header();
+    connection_t respAddress =
+        std::make_pair(header.ReturnAddress, static_cast<uint16_t>(std::stoi(header.ReturnPort)));
+    EXPECT_TRUE(server.SendMessageToClientSync(respAddress, 666, messageToSend) == true);
+    clientDispatcher.WaitForMessage(3000);
+
+    receivedMessage = clientDispatcher.Message();
+    EXPECT_TRUE(receivedMessage == messageToSend);
+
+    header = clientDispatcher.Header();
+    respAddress =
+        std::make_pair(header.ReturnAddress, static_cast<uint16_t>(std::stoi(header.ReturnPort)));
+
+    EXPECT_TRUE(respAddress == serverConn);
+}
+
 TEST(AsioTest, testCase_TestSimpleSync_OnCloseCallback)
 {
     MessageDispatcher serverDispatcher;
@@ -2189,6 +2235,248 @@ TEST(AsioTest, testCase_TestSimpleMulticast_DifferentAdapters)
 
     MyMessage receivedMessage = rcvrDispatcher.Message();
     EXPECT_FALSE(receivedMessage == messageToSend);
+}
+
+TEST(AsioTest, testCase_TestAsync_SmallSendPool)
+{
+    hgl::asio_compat::io_service_t io;
+    auto                           connections = std::make_shared<TcpConnections>();
+
+    TcpConnSettings settings;
+    settings.sendPoolMsgSize               = 64;
+    settings.sendPoolMsgCount              = 1;
+    settings.maxAllowedUnsentAsyncMessages = 3;
+
+    auto connection = std::make_shared<TcpConnection>(
+        io,
+        connections,
+        [](char_buf_cspan_t) { return size_t{0}; },
+        [](char_buf_cspan_t) {},
+        settings);
+
+    boost_tcp_acceptor_t acceptor(io, boost_tcp_t::endpoint(boost_tcp_t::v4(), 0));
+    auto                 endpoint = acceptor.local_endpoint();
+    endpoint.address(
+        boost_tcp_t::endpoint(hgl::asio_compat::make_address("127.0.0.1"), 0).address());
+
+    connection->Socket().connect(endpoint);
+    boost_tcp_t::socket peer{io};
+    acceptor.accept(peer);
+
+    const char             data[] = {'A'};
+    const char_buf_cspan_t message{data, sizeof(data)};
+
+    // The executor is idle, so none of these reservations can be retired yet.
+    EXPECT_TRUE(connection->SendMessageAsync(message));
+    EXPECT_TRUE(connection->SendMessageAsync(message));
+    EXPECT_TRUE(connection->SendMessageAsync(message));
+    EXPECT_FALSE(connection->SendMessageAsync(message));
+    EXPECT_EQ(3u, connection->NumberOfUnsentAsyncMessages());
+
+    io.run();
+    EXPECT_EQ(0u, connection->NumberOfUnsentAsyncMessages());
+
+#if BOOST_VERSION >= 106600
+    io.restart();
+#else
+    io.reset();
+#endif
+
+    EXPECT_TRUE(connection->SendMessageAsync(message));
+    io.run();
+    EXPECT_EQ(0u, connection->NumberOfUnsentAsyncMessages());
+}
+
+TEST(AsioTest, testCase_TestAsyncClose_RemovesConnectionOnce)
+{
+    hgl::asio_compat::io_service_t io;
+    auto                           connections = std::make_shared<TcpConnections>();
+    const connection_t             endpoint{"127.0.0.1", 22222};
+    size_t                         closeCount = 0;
+
+    connections->SetOnCloseCallback(
+        [&](connection_t const& closedEndpoint)
+        {
+            EXPECT_EQ(endpoint, closedEndpoint);
+            ++closeCount;
+        });
+
+    auto connection = std::make_shared<TcpConnection>(
+        io,
+        connections,
+        [](char_buf_cspan_t) { return size_t{0}; },
+        [](char_buf_cspan_t) {},
+        TcpConnSettings{});
+
+    connections->Add(endpoint, connection);
+    connection->CloseConnectionAsync();
+    connection->CloseConnectionAsync();
+
+    EXPECT_EQ(0u, closeCount);
+    EXPECT_FALSE(connections->Empty());
+
+    io.run();
+
+    EXPECT_TRUE(connections->Empty());
+    EXPECT_EQ(1u, closeCount);
+    EXPECT_NO_THROW(connection->CloseConnection());
+    EXPECT_EQ(1u, closeCount);
+}
+
+TEST(AsioTest, testCase_TestBuildMessageInto_MatchesBuild)
+{
+    MessageBuilder         builder;
+    const connection_t     replyAddress{"127.0.0.1", 12345};
+    const char_buffer_t    raw{'A', '\0', 'B'};
+    const char_buf_cspan_t payload{raw.data(), raw.size()};
+
+    // An unspecified response address uses the fallback.
+    const auto    rawFrame = builder.Build(payload, 666, 42, 7, replyAddress);
+    char_buffer_t destination(rawFrame.size());
+
+    ASSERT_TRUE(BuildMessageInto(char_buf_span_t{destination.data(), destination.size()},
+                                 payload,
+                                 666,
+                                 42,
+                                 7,
+                                 NULL_CONNECTION,
+                                 replyAddress,
+                                 builder));
+
+    EXPECT_EQ(char_buffer_t(rawFrame.begin(), rawFrame.end()), destination);
+
+    MyMessage message;
+    message.FillMessage();
+
+    using Archive = serialize::archives::out_port_bin_t;
+    const auto serialisedFrame =
+        builder.Build<MyMessage, Archive>(666, message, 42, 7, replyAddress);
+    const char_buffer_t expected(serialisedFrame.begin(), serialisedFrame.end());
+
+    // An explicit response address takes precedence over the fallback.
+    const connection_t otherAddress{"127.0.0.1", 54321};
+    const bool         built =
+        BuildMessageInto<MyMessage, Archive>(666,
+                                             message,
+                                             42,
+                                             7,
+                                             replyAddress,
+                                             otherAddress,
+                                             builder,
+                                             [&](size_t wireBytes) -> char_buf_span_t
+                                             {
+                                                 EXPECT_EQ(expected.size(), wireBytes);
+                                                 destination.resize(wireBytes);
+                                                 return {destination.data(), destination.size()};
+                                             });
+
+    ASSERT_TRUE(built);
+    EXPECT_EQ(expected, destination);
+}
+
+TEST(AsioTest, testCase_TestSimplePooledAsync_RawAndSerialised)
+{
+    SimpleTcpSettings settings;
+    settings.connSettings.sendPoolMsgSize               = 4096;
+    settings.connSettings.sendPoolMsgCount              = 4;
+    settings.connSettings.maxAllowedUnsentAsyncMessages = 4;
+
+    SyncEvent                  serverReceived;
+    SyncEvent                  clientReceived;
+    default_received_message_t serverMessage;
+    default_received_message_t clientMessage;
+
+    SimpleTcpServer server(
+        22222,
+        [&](default_received_message_ptr_t const& message)
+        {
+            serverMessage = *message;
+            serverReceived.Signal();
+        },
+        settings);
+
+    SimpleTcpClientList clients(
+        [&](default_received_message_ptr_t const& message)
+        {
+            clientMessage = *message;
+            clientReceived.Signal();
+        },
+        settings);
+
+    const connection_t     serverAddress{"127.0.0.1", 22222};
+    const char_buffer_t    raw{'A', '\0', 'B'};
+    const char_buf_cspan_t payload{raw.data(), raw.size()};
+
+    ASSERT_TRUE(clients.SendMessageToServerPooledAsync(serverAddress, payload, 666, 42, 7));
+    ASSERT_TRUE(serverReceived.WaitForTime(3000));
+    EXPECT_EQ(raw, serverMessage.body);
+
+    const connection_t clientAddress{
+        serverMessage.header.ReturnAddress,
+        static_cast<uint16_t>(std::stoi(serverMessage.header.ReturnPort))};
+
+    ASSERT_TRUE(server.SendMessageToClientPooledAsync(clientAddress, payload, 666, 42, 7));
+    ASSERT_TRUE(clientReceived.WaitForTime(3000));
+    EXPECT_EQ(raw, clientMessage.body);
+
+    MyMessage expected;
+    expected.FillMessage();
+
+    ASSERT_TRUE(clients.SendMessageToServerPooledAsync(serverAddress, 666, expected, 43, 8));
+    ASSERT_TRUE(serverReceived.WaitForTime(3000));
+    EXPECT_TRUE(ToObject<MyMessage>(serverMessage.body) == expected);
+
+    ASSERT_TRUE(server.SendMessageToClientPooledAsync(clientAddress, 666, expected, 43, 8));
+    ASSERT_TRUE(clientReceived.WaitForTime(3000));
+    EXPECT_TRUE(ToObject<MyMessage>(clientMessage.body) == expected);
+}
+
+TEST(AsioTest, testCase_TestAsyncSendBuffer_ReleasesLease)
+{
+    hgl::asio_compat::io_service_t io;
+    auto                           connections = std::make_shared<TcpConnections>();
+
+    TcpConnSettings settings;
+    settings.sendPoolMsgSize               = 64;
+    settings.sendPoolMsgCount              = 1;
+    settings.maxAllowedUnsentAsyncMessages = 2;
+
+    auto first = std::make_shared<TcpConnection>(
+        io,
+        connections,
+        [](char_buf_cspan_t) { return size_t{0}; },
+        [](char_buf_cspan_t) {},
+        settings);
+
+    auto second = std::make_shared<TcpConnection>(
+        io,
+        connections,
+        [](char_buf_cspan_t) { return size_t{0}; },
+        [](char_buf_cspan_t) {},
+        settings);
+
+    {
+        auto buffer = first->AcquireAsyncSendBuffer(16);
+        ASSERT_TRUE(static_cast<bool>(buffer));
+        EXPECT_EQ(16u, buffer.Size());
+        EXPECT_EQ(1u, first->NumberOfUnsentAsyncMessages());
+
+        // A reservation is available, but the only pool slot is leased.
+        EXPECT_FALSE(static_cast<bool>(first->AcquireAsyncSendBuffer(16)));
+        EXPECT_EQ(1u, first->NumberOfUnsentAsyncMessages());
+    }
+
+    EXPECT_EQ(0u, first->NumberOfUnsentAsyncMessages());
+
+    auto buffer = first->AcquireAsyncSendBuffer(16);
+    ASSERT_TRUE(static_cast<bool>(buffer));
+
+    EXPECT_FALSE(second->SendMessageAsync(std::move(buffer)));
+    EXPECT_EQ(0u, first->NumberOfUnsentAsyncMessages());
+    EXPECT_EQ(0u, second->NumberOfUnsentAsyncMessages());
+
+    auto reused = first->AcquireAsyncSendBuffer(16);
+    EXPECT_TRUE(static_cast<bool>(reused));
 }
 
 TEST(AsioTest, testCase_testNetUtils_GetIpAndSubnetMask)
