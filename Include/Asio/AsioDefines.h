@@ -75,9 +75,16 @@ enum eRespAddressLen : uint32_t
 enum eMagicStringLen : uint32_t
 {
     MAGIC_STRING_LEN = 16
-};
+};e
 /*! \brief Constant defining default magic string as "_BEGIN_MESSAGE_". */
 extern const char DEFAULT_MAGIC_STRING[];
+
+/*! \brief Constant defining message header offset to start of MessageLength field. */
+enum eMessageLenConsts : uint32_t
+{
+    MESSAGE_LENGTH_OFFSET    = 32,
+    MESSAGE_LENGTH_FIELD_LEN = 16
+};
 
 /*! \brief Message serialization archive type enumeration. See SerializeToVector.h.*/
 enum class eArchiveType : uint8_t
@@ -202,6 +209,14 @@ enum eDefTcpConnectTimeout : uint32_t
     MAX_TCP_CONNECT_TIMEOUT = 3000
 };
 
+/*! \brief Async send stats for TCP connections. */
+struct AsyncSendStats
+{
+    uint64_t poolFallbacks{0};
+    uint64_t oversizedAllocations{0};
+    uint64_t outstandingLimitRejects{0};
+};
+
 /*! \brief TCP connection settings structure. */
 struct CORE_LIBRARY_DLL_SHARED_API TcpConnSettings
 {
@@ -239,19 +254,21 @@ struct CORE_LIBRARY_DLL_SHARED_API TcpConnSettings
      * Set to 0 to read the entire remaining message.
      */
     size_t maxReadChunkSize{DEFAULT_SMALL_RESERVED_SIZE};
+    /*! \brief Number of send-pool slots per connection.
+     *  Set to 0 to use maxAllowedUnsentAsyncMessages.
+     */
+    size_t sendPoolMsgCount{0};
 
     TcpConnSettings()
     {
     }
 
-    TcpConnSettings(size_t minAmountToRead_, eSendOption sendOption_,
-                    size_t maxAllowedUnsentAsyncMessages_, size_t sendPoolMsgSize_,
-                    uint32_t maxTcpConnectTimeout_, size_t sendBufferSize_ = 0,
-                    size_t           recvBufferSize_         = 0,
-                    eKeepAliveOption keepAliveOption_        = eKeepAliveOption::off,
-                    size_t           maxMessageSize_         = 0,
-                    size_t           recvMessageReserveSize_ = DEFAULT_LARGE_RESERVED_SIZE,
-                    size_t           maxReadChunkSize_       = DEFAULT_SMALL_RESERVED_SIZE)
+    TcpConnSettings(
+        size_t minAmountToRead_, eSendOption sendOption_, size_t maxAllowedUnsentAsyncMessages_,
+        size_t sendPoolMsgSize_, uint32_t maxTcpConnectTimeout_, size_t sendBufferSize_ = 0,
+        size_t recvBufferSize_ = 0, eKeepAliveOption keepAliveOption_ = eKeepAliveOption::off,
+        size_t maxMessageSize_ = 0, size_t recvMessageReserveSize_ = DEFAULT_LARGE_RESERVED_SIZE,
+        size_t maxReadChunkSize_ = DEFAULT_SMALL_RESERVED_SIZE, size_t sendPoolMsgCount_ = 0)
         : minAmountToRead(minAmountToRead_)
         , sendOption(sendOption_)
         , maxAllowedUnsentAsyncMessages(maxAllowedUnsentAsyncMessages_)
@@ -263,6 +280,7 @@ struct CORE_LIBRARY_DLL_SHARED_API TcpConnSettings
         , maxMessageSize(maxMessageSize_)
         , recvMessageReserveSize(recvMessageReserveSize_)
         , maxReadChunkSize(maxReadChunkSize_)
+        , sendPoolMsgCount(sendPoolMsgCount_)
     {
     }
 
@@ -286,9 +304,10 @@ struct CORE_LIBRARY_DLL_SHARED_API TcpConnSettings
         std::swap(sendBufferSize, settings.sendBufferSize);
         std::swap(recvBufferSize, settings.recvBufferSize);
         std::swap(keepAliveOption, settings.keepAliveOption);
-		std::swap(maxMessageSize, settings.maxMessageSize);
+        std::swap(maxMessageSize, settings.maxMessageSize);
         std::swap(recvMessageReserveSize, settings.recvMessageReserveSize);
         std::swap(maxReadChunkSize, settings.maxReadChunkSize);
+        std::swap(sendPoolMsgCount, settings.sendPoolMsgCount);
         return *this;
     }
 // If noexcept is supported as a functiont type, not a dynamic exception specification since C++17.
@@ -317,19 +336,17 @@ struct CORE_LIBRARY_DLL_SHARED_API SimpleTcpSettings
     {
     }
 
-    SimpleTcpSettings(size_t minAmountToRead_, eSendOption sendOption_,
-                      size_t maxAllowedUnsentAsyncMessages_, size_t sendPoolMsgSize_,
-                      uint32_t maxTcpConnectTimeout_, size_t memPoolMsgCount_,
-                      size_t recvPoolMsgSize_, size_t sendBufferSize_ = 0,
-                      size_t           recvBufferSize_  = 0,
-                      eKeepAliveOption keepAliveOption_ = eKeepAliveOption::off,
-					  size_t           maxMessageSize_         = 0,
-                      size_t           recvMessageReserveSize_ = DEFAULT_LARGE_RESERVED_SIZE,
-                      size_t           maxReadChunkSize_       = DEFAULT_SMALL_RESERVED_SIZE)
+    SimpleTcpSettings(
+        size_t minAmountToRead_, eSendOption sendOption_, size_t maxAllowedUnsentAsyncMessages_,
+        size_t sendPoolMsgSize_, uint32_t maxTcpConnectTimeout_, size_t memPoolMsgCount_,
+        size_t recvPoolMsgSize_, size_t sendBufferSize_ = 0, size_t recvBufferSize_ = 0,
+        eKeepAliveOption keepAliveOption_ = eKeepAliveOption::off, size_t maxMessageSize_ = 0,
+        size_t recvMessageReserveSize_ = DEFAULT_LARGE_RESERVED_SIZE,
+        size_t maxReadChunkSize_ = DEFAULT_SMALL_RESERVED_SIZE, size_t sendPoolMsgCount_ = 0)
         : connSettings(minAmountToRead_, sendOption_, maxAllowedUnsentAsyncMessages_,
                        sendPoolMsgSize_, maxTcpConnectTimeout_, sendBufferSize_, recvBufferSize_,
                        keepAliveOption_, maxMessageSize_, recvMessageReserveSize_,
-                       maxReadChunkSize_)
+                       maxReadChunkSize_, sendPoolMsgCount_)
         , memPoolMsgCount(memPoolMsgCount_)
         , recvPoolMsgSize(recvPoolMsgSize_)
     {
