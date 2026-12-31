@@ -31,6 +31,7 @@
 #include <cstring>
 #include <ios>
 #include <stdexcept>
+#include <cassert>
 #include <boost/bind.hpp>
 #include <boost/exception/all.hpp>
 #if defined(USE_SOCKET_DEBUG)
@@ -47,6 +48,147 @@ namespace tcp
 // ****************************************************************************
 // 'class TcpConnection' definition
 // ****************************************************************************
+TcpConnection::AsyncSendState::AsyncSendState(size_t maxOutstanding, size_t poolMsgSize,
+                                              size_t poolMsgCount)
+    : m_maxOutstanding{maxOutstanding}
+    , m_poolMsgSize{poolMsgSize}
+{
+    if (m_maxOutstanding == 0 || m_poolMsgSize == 0)
+    {
+        return;
+    }
+
+    const size_t slotCount =
+        poolMsgCount == 0 ? m_maxOutstanding : std::min(poolMsgCount, m_maxOutstanding);
+
+    m_msgPool.resize(slotCount);
+    m_availablePoolIndices.reserve(slotCount);
+
+    for (size_t i = 0; i < slotCount; ++i)
+    {
+        m_availablePoolIndices.push_back(i);
+    }
+}
+
+bool TcpConnection::AsyncSendState::TryReserve()
+{
+    auto outstanding = m_numUnsentAsyncMessages.load(std::memory_order_relaxed);
+
+    while (outstanding < m_maxOutstanding)
+    {
+        if (m_numUnsentAsyncMessages.compare_exchange_weak(
+                outstanding, outstanding + 1, std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void TcpConnection::AsyncSendState::ReleaseReservation() NO_EXCEPT_
+{
+    m_numUnsentAsyncMessages.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+bool TcpConnection::AsyncSendState::TryAcquirePoolIndex(size_t& index)
+{
+    std::lock_guard<std::mutex> lock{m_poolMutex};
+
+    if (m_availablePoolIndices.empty())
+    {
+        return false;
+    }
+
+    index = m_availablePoolIndices.back();
+
+    m_availablePoolIndices.pop_back();
+
+    return true;
+}
+
+void TcpConnection::AsyncSendState::ReleasePoolIndex(size_t index) NO_EXCEPT_
+{
+    std::lock_guard<std::mutex> lock{m_poolMutex};
+
+    m_availablePoolIndices.push_back(index);
+}
+
+TcpConnection::PendingWrite::PendingWrite(PendingWrite&& other) NO_EXCEPT_
+    : state{std::move(other.state)},
+      kind{other.kind},
+      len{other.len},
+      poolIndex{other.poolIndex},
+      dyn{std::move(other.dyn)}
+{
+    other.kind      = eKind::dynamic;
+    other.len       = 0;
+    other.poolIndex = 0;
+}
+
+TcpConnection::PendingWrite& TcpConnection::PendingWrite::operator=(PendingWrite&& other) NO_EXCEPT_
+{
+    if (this != &other)
+    {
+        // Release any resources already owned by this object.
+        Reset();
+
+        state     = std::move(other.state);
+        kind      = other.kind;
+        len       = other.len;
+        poolIndex = other.poolIndex;
+        dyn       = std::move(other.dyn);
+
+        other.kind      = eKind::dynamic;
+        other.len       = 0;
+        other.poolIndex = 0;
+    }
+
+    return *this;
+}
+
+TcpConnection::PendingWrite::~PendingWrite()
+{
+    Reset();
+}
+
+void TcpConnection::PendingWrite::Reset() NO_EXCEPT_
+{
+    if (!state)
+    {
+        return;
+    }
+
+    if (kind == eKind::pool)
+    {
+        state->ReleasePoolIndex(poolIndex);
+    }
+    else
+    {
+        dyn.reset();
+    }
+
+    // Release backing storage before making the
+    // outstanding-message slot available again.
+    state->ReleaseReservation();
+
+    state.reset();
+
+    kind      = eKind::dynamic;
+    len       = 0;
+    poolIndex = 0;
+}
+
+const char* TcpConnection::PendingWrite::Data() const NO_EXCEPT_
+{
+    if (kind == eKind::pool)
+    {
+        return state->m_msgPool[poolIndex].data();
+    }
+
+    return dyn->data();
+}
+
 TcpConnection::TcpConnection(asio_compat::io_service_t&                 ioService,
                              const std::shared_ptr<TcpConnections>&     connections,
                              const defs::check_bytes_left_to_read_t&    checkBytesLeftToRead,
@@ -54,7 +196,8 @@ TcpConnection::TcpConnection(asio_compat::io_service_t&                 ioServic
                              const TcpConnSettings&                     settings,
                              const defs::message_received_handler_ex_t& messageReceivedHandlerEx,
                              const defs::check_bytes_left_to_read_ex_t& checkBytesLeftToReadEx)
-    : m_closing{false}
+    : m_ioService{ioService}
+    , m_closing{false}
     , m_strand(asio_compat::make_strand(ioService))
     , m_connections{connections}
     , m_checkBytesLeftToRead{checkBytesLeftToRead}
@@ -62,8 +205,6 @@ TcpConnection::TcpConnection(asio_compat::io_service_t&                 ioServic
     , m_messageReceivedHandler{messageReceivedHandler}
     , m_messageReceivedHandlerEx{messageReceivedHandlerEx}
     , m_settings{settings}
-    , m_connectEvent(threads::eNotifyType::signalOneThread, threads::eResetCondition::manualReset,
-                   threads::eIntialCondition::notSignalled)
     , m_socket{ioService}
 {
     CheckCallbacks();
@@ -86,13 +227,12 @@ TcpConnection::TcpConnection(asio_compat::io_service_t&              ioService,
                              const defs::message_received_handler_t& messageReceivedHandler,
                              eSendOption sendOption, size_t maxAllowedUnsentAsyncMessages,
                              size_t sendPoolMsgSize)
-    : m_closing{false}
+    : m_ioService{ioService}
+    , m_closing{false}
     , m_strand{asio_compat::make_strand(ioService)}
     , m_connections{connections}
     , m_checkBytesLeftToRead{checkBytesLeftToRead}
     , m_messageReceivedHandler{messageReceivedHandler}
-    , m_connectEvent(threads::eNotifyType::signalOneThread, threads::eResetCondition::manualReset,
-                   threads::eIntialCondition::notSignalled)
     , m_socket{ioService}
 {
     CheckCallbacks();
@@ -124,6 +264,24 @@ const boost_tcp_t::socket& TcpConnection::Socket() const
 
 bool TcpConnection::Connect(const defs::connection_t& endPoint)
 {
+    struct ConnectAttempt
+    {
+        boost_sys::error_code error;
+        SyncEvent             done{eNotifyType::signalOneThread,
+                                   eResetCondition::manualReset,
+                                   eIntialCondition::notSignalled};
+    };
+
+    // Connect waits for a handler on this I/O service.
+    if (IsClosing() || m_ioService.stopped() || m_strand.running_in_this_thread()
+#if BOOST_VERSION >= 106600
+        || m_ioService.get_executor().running_in_this_thread()
+#endif
+    )
+    {
+        return false;
+    }
+
     try
     {
 #if defined(USE_SOCKET_DEBUG)
@@ -131,60 +289,50 @@ bool TcpConnection::Connect(const defs::connection_t& endPoint)
                                                                     << endPoint.second);
 #endif
 
-        boost_tcp_t::endpoint tcpEndPoint(asio_compat::make_address(endPoint.first),
-                                          endPoint.second);
+        const boost_tcp_t::endpoint tcpEndPoint(asio_compat::make_address(endPoint.first),
+                                                endPoint.second);
 
-        // Error object must not go out of scope before handler called.
-        auto connectError = std::make_shared<boost::system::error_code>();
-
-        // Don't want any previously timed out calls to WaitForTime to fire by
-        // mistake when trying to setup a new call to WaitForTime.
-        m_connectEvent.Reset();
-
-        auto connectionId = NextConnectionId();
-        SetCurrentConnectionId(connectionId);
+        auto attempt = std::make_shared<ConnectAttempt>();
+        auto self    = shared_from_this();
 
         m_socket.async_connect(tcpEndPoint,
                                asio_compat::wrap(m_strand,
-                                                 boost::bind(&TcpConnection::ConnectHandler,
-                                                             shared_from_this(),
-                                                             _1,
-                                                             connectError,
-                                                             connectionId)));
+                                                 [self, attempt](const boost_sys::error_code& ec)
+                                                 {
+                                                     // Keep the connection and attempt alive
+                                                     // through completion.
+                                                     (void)self;
+                                                     attempt->error = ec;
+                                                     attempt->done.Signal();
+                                                 }));
 
-        // Async connect event signalled within time limit.
-        if (m_connectEvent.WaitForTime(m_settings.maxTcpConnectTimeout))
-        {
-            if (*connectError)
-            {
-#if defined(USE_SOCKET_DEBUG)
-                DEBUG_MESSAGE_EX_ERROR("Async connect reported an error: "
-                                       << connectError->message() << ", for: " << endPoint.first
-                                       << ":" << endPoint.second);
-#endif
-                boost_sys::error_code ec;
-                m_socket.close(ec);
-
-                return false;
-            }
-        }
-        // Async connect timed out.
-        else
+        if (!attempt->done.WaitForTime(m_settings.maxTcpConnectTimeout))
         {
 #if defined(USE_SOCKET_DEBUG)
             DEBUG_MESSAGE_EX_ERROR("Async connect timeout, for: " << endPoint.first << ":"
                                                                   << endPoint.second);
 #endif
-            // Make sure async_connect gets cancelled, just in case close() isn't enough.
             boost_sys::error_code ec;
-            m_socket.cancel(ec);
             m_socket.close(ec);
+            return false;
+        }
 
+        if (attempt->error)
+        {
+#if defined(USE_SOCKET_DEBUG)
+            DEBUG_MESSAGE_EX_ERROR("Async connect reported an error: "
+                                   << attempt->error.message() << ", for: " << endPoint.first << ":"
+                                   << endPoint.second);
+#endif
+            boost_sys::error_code ec;
+            m_socket.close(ec);
             return false;
         }
 
         if (!ApplySocketOptions(endPoint))
         {
+            boost_sys::error_code ec;
+            m_socket.close(ec);
             return false;
         }
 
@@ -194,6 +342,7 @@ bool TcpConnection::Connect(const defs::connection_t& endPoint)
 #endif
 
         StartAsyncRead(endPoint);
+        return true;
     }
     catch (...)
     {
@@ -204,44 +353,106 @@ bool TcpConnection::Connect(const defs::connection_t& endPoint)
 #endif
         return false;
     }
+}
 
-    return true;
+void TcpConnection::CloseConnectionAsync()
+{
+    std::lock_guard<std::mutex> lock{m_closeMutex};
+
+    if (IsClosing() || m_closePosted)
+    {
+        return;
+    }
+
+    auto self = shared_from_this();
+    asio_compat::post(m_strand, [self] { self->ProcessCloseSocket(); });
+
+    // Publish the request only after post succeeds. The posted close
+    // takes this same mutex before executing the close transition.
+    m_closePosted = true;
+    m_closing.store(true, std::memory_order_release);
 }
 
 void TcpConnection::CloseConnection()
 {
-#if defined(USE_SOCKET_DEBUG)
-    DEBUG_MESSAGE_EX_INFO("Calling CloseConnection for: " << m_endPoint.first << ":"
-                                                          << m_endPoint.second);
+    // Keep the event and the connection alive for the whole wait.
+    auto self = shared_from_this();
+
+    if (m_closedEvent.WaitForTime(0))
+    {
+        return;
+    }
+
+    if (m_strand.running_in_this_thread()
+#if BOOST_VERSION >= 106600
+        || m_ioService.get_executor().running_in_this_thread()
 #endif
-    bool postClose = false;
-
+    )
     {
-        std::lock_guard<std::mutex> lock{m_mutex};
+        throw std::logic_error("Blocking TCP close called from an I/O handler");
+    }
 
-        m_closing.store(true, std::memory_order_release);
+    CloseConnectionAsync();
 
-        if (!m_socket.is_open())
+    while (!m_closedEvent.WaitForTime(50))
+    {
+        if (m_ioService.stopped() && !m_closedEvent.WaitForTime(0))
         {
-            // Ensure the container gets cleaned even if the socket is already closed.
-            DestroySelf();          // idempotent via m_removed
-            m_closedEvent.Signal(); // preserve the blocking contract
-            return;
+            throw std::runtime_error("I/O service stopped before TCP close completed");
         }
-
-        postClose = true;
     }
-
-    if (postClose)
-    {
-        asio_compat::post(m_strand,
-                          boost::bind(&TcpConnection::ProcessCloseSocket, shared_from_this()));
-    }
-
-    m_closedEvent.Wait();
 }
 
-bool TcpConnection::ApplySocketOptions(CORELIB_ARG_MAYBE_UNUSED defs::connection_t const& endPoint)
+void TcpConnection::ProcessCloseSocket()
+{
+    if (m_closeStarted)
+    {
+        return;
+    }
+
+    m_closeStarted = true;
+    {
+        std::lock_guard<std::mutex> lock{m_closeMutex};
+        m_closing.store(true, std::memory_order_release);
+    }
+
+    DiscardQueuedWritesOnStrand();
+
+    boost_sys::error_code ec;
+    m_socket.shutdown(boost_tcp_t::socket::shutdown_both, ec);
+    m_socket.close(ec);
+
+    try
+    {
+        DestroySelfOnStrand();
+    }
+    catch (...)
+    {
+        // Report through the existing diagnostic facility if it is
+        // safe to call here. Keep the exception out of io_service::run().
+    }
+
+    m_closedEvent.Signal();
+}
+
+void TcpConnection::DestroySelf()
+{
+    if (m_strand.running_in_this_thread())
+    {
+        ProcessCloseSocket();
+    }
+    else
+    {
+        CloseConnectionAsync();
+    }
+}
+
+void TcpConnection::AbortReceiveOnStrand()
+{
+    ProcessCloseSocket();
+}
+
+bool TcpConnection::ApplySocketOptions(HGL_ARG_MAYBE_UNUSED defs::connection_t const& endPoint)
 {
     CORELIB_UNUSED_ARG(endPoint)
 
@@ -311,38 +522,6 @@ bool TcpConnection::IsClosing() const
     return m_closing.load(std::memory_order_acquire);
 }
 
-void TcpConnection::ProcessCloseSocket()
-{
-    boost_sys::error_code ec;
-    m_socket.shutdown(boost_tcp_t::socket::shutdown_both, ec);
-    m_socket.close(ec);
-
-    // We ARE on strand here
-    bool expected = false;
-
-    if (m_removed.compare_exchange_strong(expected, true))
-    {
-        DestroySelfOnStrand();
-    }
-
-    m_closedEvent.Signal();
-}
-
-void TcpConnection::DestroySelf()
-{
-    bool expected = false;
-
-    if (!m_removed.compare_exchange_strong(expected, true))
-    {
-        return;
-    }
-
-    // If strand is dead / io_service stopped, posting may never run.
-    // But in practice, during normal lifetime, this is correct.
-    asio_compat::post(m_strand,
-                      boost::bind(&TcpConnection::DestroySelfOnStrand, shared_from_this()));
-}
-
 void TcpConnection::DestroySelfOnStrand()
 {
     // Lock weak_ptr safely
@@ -358,6 +537,13 @@ void TcpConnection::DestroySelfOnStrand()
 
 void TcpConnection::StartAsyncRead(const defs::connection_t& endPoint)
 {
+    std::unique_lock<std::mutex> closeLock{m_closeMutex};
+
+    if (IsClosing())
+    {
+        return;
+    }
+
     // Reduce scope of mutex to store endpoint
     {
         std::lock_guard<std::mutex> lock{m_mutex};
@@ -376,9 +562,19 @@ void TcpConnection::StartAsyncRead(const defs::connection_t& endPoint)
 
     connections->Add(self->m_endPoint, self);
 
-    asio_compat::post(
-        m_strand,
-        boost::bind(&TcpConnection::AsyncReadFromSocket, self, self->m_settings.minAmountToRead));
+    try
+    {
+        asio_compat::post(m_strand,
+                          boost::bind(&TcpConnection::AsyncReadFromSocket,
+                                      self,
+                                      self->m_settings.minAmountToRead));
+    }
+    catch (...)
+    {
+        closeLock.unlock();
+        DestroySelf();
+        throw;
+    }
 }
 
 void TcpConnection::AsyncReadFromSocket(size_t amountToRead)
@@ -436,6 +632,11 @@ void TcpConnection::AsyncReadFromSocket(size_t amountToRead)
 void TcpConnection::ReadComplete(const boost_sys::error_code& error, size_t bytesReceived,
                                  size_t bytesExpected)
 {
+    if (IsClosing())
+    {
+        return;
+    }
+
     size_t numBytes    = 0;
     bool   clearMsgBuf = false;
 
@@ -531,10 +732,6 @@ void TcpConnection::ReadComplete(const boost_sys::error_code& error, size_t byte
 
 bool TcpConnection::SendMessageAsync(defs::char_buf_cspan_t message)
 {
-    // Copying overload: accepts if we can reserve a slot.
-    // We *prepare* the pool/dynamic backing store before posting to the strand to avoid
-    // per-send allocations when the pool is enabled.
-    // "true" means accepted/queued for sending by this connection (not that it reached the wire).
     if (IsClosing())
     {
         return false;
@@ -547,29 +744,70 @@ bool TcpConnection::SendMessageAsync(defs::char_buf_cspan_t message)
         return false;
     }
 
+    return PostPreparedWrite(std::move(w));
+}
+
+TcpConnection::SendBuffer TcpConnection::AcquireAsyncSendBuffer(size_t wireBytes)
+{
+    SendBuffer  buffer;
+    const auto& state = m_asyncSendState;
+
+    if (IsClosing() || !state || wireBytes == 0 || state->m_msgPool.empty() ||
+        wireBytes > state->m_poolMsgSize)
+    {
+        return buffer;
+    }
+
+    if (!state->TryReserve())
+    {
+        state->m_outstandingLimitRejects.fetch_add(1, std::memory_order_relaxed);
+        return buffer;
+    }
+
+    // Own the reservation before acquiring or allocating a slot.
+    auto& write = buffer.m_write;
+    write.state = state;
+
     try
     {
-        asio_compat::post(m_strand, EnqueuePreparedSendHandler(shared_from_this(), std::move(w)));
+        size_t index = 0;
+        if (!state->TryAcquirePoolIndex(index))
+        {
+            return {};
+        }
 
-        return true;
+        write.kind      = PendingWrite::eKind::pool;
+        write.poolIndex = index;
+
+        auto& block = state->m_msgPool[index];
+        if (block.size() < state->m_poolMsgSize)
+        {
+            block.resize(state->m_poolMsgSize);
+        }
+
+        write.len = wireBytes;
+
+        if (IsClosing())
+        {
+            return {};
+        }
     }
     catch (...)
     {
-        // Extremely rare (post throwing), but keep reservation accurate.
-        if (w.kind == PendingWrite::eKind::pool)
-        {
-            ReleasePoolIndex(w.poolIndex);
-        }
+        return {};
+    }
 
-        m_numUnsentAsyncMessages.fetch_sub(1, std::memory_order_acq_rel);
+    return buffer;
+}
 
-#if defined(USE_SOCKET_DEBUG)
-        DEBUG_MESSAGE_EX_ERROR("Error in SendMessageAsync(post), error: "
-                               << boost::current_exception_diagnostic_information()
-                               << ", for: " << m_endPoint.first << ":" << m_endPoint.second);
-#endif
+bool TcpConnection::SendMessageAsync(SendBuffer buffer)
+{
+    if (!buffer || IsClosing() || buffer.m_write.state != m_asyncSendState)
+    {
         return false;
     }
+
+    return PostPreparedWrite(std::move(buffer.m_write));
 }
 
 bool TcpConnection::SendMessageSync(defs::char_buf_cspan_t message)
@@ -609,317 +847,312 @@ bool TcpConnection::SendMessageSync(defs::char_buf_cspan_t message)
 // High-performance async write pipeline (strand-only)
 // -----------------------------------------------------------------------------
 
-bool TcpConnection::TryAcquirePoolIndex(size_t& idx)
-{
-    std::lock_guard<std::mutex> lock{m_poolMutex};
-
-    if (m_availablePoolIndices.empty())
-    {
-        return false;
-    }
-
-    idx = m_availablePoolIndices.back();
-    m_availablePoolIndices.pop_back();
-    return true;
-}
-
-void TcpConnection::ReleasePoolIndex(size_t idx)
-{
-    std::lock_guard<std::mutex> lock{m_poolMutex};
-    m_availablePoolIndices.push_back(idx);
-}
-
-// Uses move semantics hence pass by value
 void TcpConnection::EnqueuePreparedSendOnStrand(PendingWrite w)
 {
     if (IsClosing())
     {
-        // If we already took a pool slot, return it.
-        if (w.kind == PendingWrite::eKind::pool)
-        {
-            ReleasePoolIndex(w.poolIndex);
-        }
-        DecrementUnsentAsyncCounterOnStrand();
+        // RAII automatically releases the prepared write.
         return;
     }
 
-    m_pendingWrites.push_back(std::move(w));
+    try
+    {
+        m_pendingWrites.push_back(std::move(w));
+    }
+    catch (...)
+    {
+#if defined(USE_SOCKET_DEBUG)
+        DEBUG_MESSAGE_EX_ERROR("Failed to enqueue asynchronous write, error: "
+                               << boost::current_exception_diagnostic_information()
+                               << ", for: " << m_endPoint.first << ":" << m_endPoint.second);
+#endif
+
+        // Release the prepared write before terminating
+        // the connection.
+        w.Reset();
+
+        AbortAsyncWriteOnStrand();
+
+        return;
+    }
+
     StartNextWriteOnStrand();
 }
 
 void TcpConnection::StartNextWriteOnStrand()
 {
-    if (m_writeInProgress)
+    if (IsClosing())
     {
+        DiscardQueuedWritesOnStrand();
         return;
     }
 
-    if (m_pendingWrites.empty())
+    if (m_writeInProgress || m_pendingWrites.empty())
     {
         return;
     }
 
     m_writeInProgress = true;
-    DoAsyncWriteOnStrand(m_pendingWrites.front());
+
+    try
+    {
+        DoAsyncWriteOnStrand(m_pendingWrites.front());
+    }
+    catch (...)
+    {
+        // Initiation failed before an asynchronous
+        // operation was successfully established.
+        m_writeInProgress = false;
+
+#if defined(USE_SOCKET_DEBUG)
+        DEBUG_MESSAGE_EX_ERROR("Failed to initiate asynchronous write, error: "
+                               << boost::current_exception_diagnostic_information()
+                               << ", for: " << m_endPoint.first << ":" << m_endPoint.second);
+#endif
+
+        AbortAsyncWriteOnStrand();
+    }
 }
 
 void TcpConnection::DoAsyncWriteOnStrand(const PendingWrite& w)
 {
-    if (w.kind == PendingWrite::eKind::pool)
-    {
-        auto& block = m_msgPool[w.poolIndex];
-        boost_asio::async_write(
-            m_socket,
-            boost_asio::buffer(block.data(), w.len),
-            asio_compat::wrap(
-                m_strand,
-                boost::bind(&TcpConnection::WriteCompleteOnStrand, shared_from_this(), _1, _2)));
-    }
-    else
-    {
-        boost_asio::async_write(
-            m_socket,
-            boost_asio::buffer(w.dyn->data(), w.len),
-            asio_compat::wrap(
-                m_strand,
-                boost::bind(&TcpConnection::WriteCompleteOnStrand, shared_from_this(), _1, _2)));
-    }
+    boost_asio::async_write(
+        m_socket,
+        boost_asio::buffer(w.Data(), w.len),
+        asio_compat::wrap(
+            m_strand,
+            boost::bind(&TcpConnection::WriteCompleteOnStrand, shared_from_this(), _1, _2)));
 }
 
 void TcpConnection::WriteCompleteOnStrand(const boost_sys::error_code& error,
-                                          CORELIB_ARG_MAYBE_UNUSED size_t  bytesTransferred)
+                                          size_t                       bytesTransferred)
 {
-    CORELIB_UNUSED_ARG(bytesTransferred)
+    // An outstanding write must own the front entry.
+    assert(m_writeInProgress);
+    assert(!m_pendingWrites.empty());
 
-    if (m_pendingWrites.empty())
+    if (!m_writeInProgress || m_pendingWrites.empty())
     {
-        // Should not happen, but keep state consistent.
         m_writeInProgress = false;
+
+        AbortAsyncWriteOnStrand();
+
         return;
     }
 
-    // Release resources for the completed write.
-    ReleasePendingWriteOnStrand(m_pendingWrites.front());
+    const auto bytesExpected = m_pendingWrites.front().len;
+
+    // Asio has completed its access to this buffer.
+    // RAII releases the buffer and its reservation.
     m_pendingWrites.pop_front();
 
     m_writeInProgress = false;
 
-    if (error)
+    // A shutdown may have been requested while the
+    // asynchronous write was outstanding.
+    if (IsClosing())
+    {
+        DiscardQueuedWritesOnStrand();
+        return;
+    }
+
+    if (error || bytesTransferred != bytesExpected)
     {
 #if defined(USE_SOCKET_DEBUG)
-        DEBUG_MESSAGE_EX_ERROR("Error detected in async_write completion handler, error: "
+        DEBUG_MESSAGE_EX_ERROR("Asynchronous write failed, error: "
                                << error.message() << ", " << error.category().name() << ", "
-                               << error.value() << ", will safely destroy self, for: "
-                               << m_endPoint.first << ":" << m_endPoint.second);
+                               << error.value() << ", bytes transferred: " << bytesTransferred
+                               << ", bytes expected: " << bytesExpected
+                               << ", for: " << m_endPoint.first << ":" << m_endPoint.second);
 #endif
-        // Drain anything still queued so counters/pool slots don't leak.
-        while (!m_pendingWrites.empty())
-        {
-            ReleasePendingWriteOnStrand(m_pendingWrites.front());
-            m_pendingWrites.pop_front();
-        }
 
-        DestroySelf();
+        AbortAsyncWriteOnStrand();
+
         return;
     }
 
     StartNextWriteOnStrand();
 }
 
-void TcpConnection::ReleasePendingWriteOnStrand(const PendingWrite& w)
+void TcpConnection::DiscardQueuedWritesOnStrand() NO_EXCEPT_
 {
-    // Return pool index if pool-backed.
-    if (w.kind == PendingWrite::eKind::pool)
+    if (m_writeInProgress)
     {
-        ReleasePoolIndex(w.poolIndex);
-    }
+        assert(!m_pendingWrites.empty());
 
-    DecrementUnsentAsyncCounterOnStrand();
+        // The front entry owns the buffer currently
+        // being accessed by Boost.Asio.
+        //
+        // Retain it until WriteCompleteOnStrand().
+        while (m_pendingWrites.size() > 1)
+        {
+            m_pendingWrites.pop_back();
+        }
+    }
+    else
+    {
+        // No outstanding socket write accesses
+        // any of these buffers.
+        m_pendingWrites.clear();
+    }
+}
+
+void TcpConnection::AbortAsyncWriteOnStrand()
+{
+    ProcessCloseSocket();
 }
 
 size_t TcpConnection::NumberOfUnsentAsyncMessages() const
 {
-    return m_numUnsentAsyncMessages.load(std::memory_order_acquire);
+    if (!m_asyncSendState)
+    {
+        return 0;
+    }
+
+    return m_asyncSendState->m_numUnsentAsyncMessages.load(std::memory_order_acquire);
 }
 
-void TcpConnection::DecrementUnsentAsyncCounterOnStrand()
+AsyncSendStats TcpConnection::GetAsyncSendStats() const
 {
-    // Strand-only decrement paired with the reservation in SendMessageAsync.
-    // Use fetch_sub to remain safe even if mis-called.
-    m_numUnsentAsyncMessages.fetch_sub(1, std::memory_order_acq_rel);
+    AsyncSendStats stats;
+    const auto&    state = m_asyncSendState;
+
+    if (state)
+    {
+        stats.poolFallbacks        = state->m_poolFallbacks.load(std::memory_order_relaxed);
+        stats.oversizedAllocations = state->m_oversizedAllocations.load(std::memory_order_relaxed);
+        stats.outstandingLimitRejects =
+            state->m_outstandingLimitRejects.load(std::memory_order_relaxed);
+    }
+
+    return stats;
 }
 
 void TcpConnection::InitialiseMsgPool()
 {
-    m_availablePoolIndices.clear();
-
-    if (0 == m_settings.maxAllowedUnsentAsyncMessages)
+    if (m_settings.maxAllowedUnsentAsyncMessages == 0)
     {
 #if defined(USE_SOCKET_DEBUG)
-        DEBUG_MESSAGE_EX_DEBUG(
-            "Async sending message pool NOT being used because memPoolMsgCount = "
-            << m_settings.maxAllowedUnsentAsyncMessages << ", for: " << m_endPoint.first << ":"
-            << m_endPoint.second);
+        DEBUG_MESSAGE_EX_DEBUG("Async sending disabled because maximum "
+                               "allowed unsent async messages is 0, for: "
+                               << m_endPoint.first << ":" << m_endPoint.second);
 #endif
-        m_msgPool.clear();
+
+        m_asyncSendState.reset();
+
         return;
     }
 
 #if defined(USE_SOCKET_DEBUG)
-    DEBUG_MESSAGE_EX_DEBUG("Async sending message pool will be used with memPoolMsgCount = "
+    DEBUG_MESSAGE_EX_DEBUG("Initialising asynchronous send state with "
+                           "maxAllowedUnsentAsyncMessages = "
                            << m_settings.maxAllowedUnsentAsyncMessages
-                           << " and defaultMsgSize = " << m_settings.sendPoolMsgSize
+                           << " and sendPoolMsgSize = " << m_settings.sendPoolMsgSize
                            << ", for: " << m_endPoint.first << ":" << m_endPoint.second);
 #endif
 
-    // If sendPoolMsgSize == 0 then we disable pool buffers and fall back to dynamic allocations.
-    // If sendPoolMsgSize > 0 we create fixed-size pool blocks (size == sendPoolMsgSize) so they
-    // never resize during sends. Messages larger than sendPoolMsgSize will automatically fall back
-    // to dynamic sends.
-
-    m_msgPool.clear();
-    m_availablePoolIndices.clear();
-
-    if (m_settings.sendPoolMsgSize == 0)
-    {
-        return;
-    }
-
-    const size_t poolCount = m_settings.maxAllowedUnsentAsyncMessages;
-    const size_t poolSize  = m_settings.sendPoolMsgSize;
-
-    m_msgPool.resize(poolCount);
-
-    for (auto& b : m_msgPool)
-    {
-        b.resize(poolSize);
-    }
-
-    m_availablePoolIndices.reserve(poolCount);
-
-    for (size_t i = 0; i < poolCount; ++i)
-    {
-        m_availablePoolIndices.push_back(i);
-    }
-}
-
-void TcpConnection::ConnectHandler(const boost::system::error_code&                  errorIn,
-                                   std::shared_ptr<boost::system::error_code> const& errorOut,
-                                   size_t connectionCounter) NO_EXCEPT_
-{
-    if (errorOut)
-    {
-        *errorOut = errorIn;
-    }
-
-    if (CurrentConnectionId() == connectionCounter)
-    {
-        m_connectEvent.Signal();
-    }
-}
-
-size_t TcpConnection::NextConnectionId() NO_EXCEPT_
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    auto                        id = ++m_nextConnectionId;
-    return id;
-}
-
-void TcpConnection::SetCurrentConnectionId(size_t currentConnectionId) NO_EXCEPT_
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_currentConnectionId = currentConnectionId;
-}
-
-size_t TcpConnection::CurrentConnectionId() const NO_EXCEPT_
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    return m_currentConnectionId;
+    m_asyncSendState = std::make_shared<AsyncSendState>(m_settings.maxAllowedUnsentAsyncMessages,
+                                                        m_settings.sendPoolMsgSize,
+                                                        m_settings.sendPoolMsgCount);
 }
 
 bool TcpConnection::AcquirePendingWrite(defs::char_buf_cspan_t message, PendingWrite& w)
 {
-    const size_t maxAllowed = m_settings.maxAllowedUnsentAsyncMessages;
+    // The caller supplies an empty PendingWrite.
+    const auto& state = m_asyncSendState;
 
-    if (0 == maxAllowed)
+    if (!state)
     {
 #if defined(USE_SOCKET_DEBUG)
-        DEBUG_MESSAGE_EX_DEBUG(
-            "Cannot send async message, max allowed unsent async messages is 0, for: "
-            << m_endPoint.first << ":" << m_endPoint.second);
+        DEBUG_MESSAGE_EX_DEBUG("Cannot send async message because async "
+                               "sending is disabled, for: "
+                               << m_endPoint.first << ":" << m_endPoint.second);
 #endif
+
         return false;
     }
 
-    const size_t prev = m_numUnsentAsyncMessages.fetch_add(1, std::memory_order_acq_rel);
-
-    if (prev >= maxAllowed)
+    if (!state->TryReserve())
     {
-        m_numUnsentAsyncMessages.fetch_sub(1, std::memory_order_acq_rel);
-
 #if defined(USE_SOCKET_DEBUG)
-        DEBUG_MESSAGE_EX_WARNING("Cannot send async message, currently at unsent async "
-                                 "message count limit, for: "
+        DEBUG_MESSAGE_EX_WARNING("Cannot send async message, currently at unsent "
+                                 "async message count limit, for: "
                                  << m_endPoint.first << ":" << m_endPoint.second);
 #endif
+        state->m_outstandingLimitRejects.fetch_add(1, std::memory_order_relaxed);
+
         return false;
     }
 
+    // Immediately transfer ownership of the reservation.
+    // Copying this shared_ptr cannot allocate or throw.
+    w.state = state;
+
     w.kind = PendingWrite::eKind::dynamic;
+    w.len  = message.size();
 
-    // Prefer pool when enabled AND message fits.
-    const bool   poolEnabled = !m_msgPool.empty();
-    const size_t poolCap     = m_settings.sendPoolMsgSize;
-
-    if (poolEnabled && (poolCap > 0) && (message.size() <= poolCap))
+    try
     {
-        size_t idx = 0;
-
-        if (TryAcquirePoolIndex(idx))
+        // Prefer pooled storage when enabled and the
+        // message fits within a pool buffer.
+        if (!state->m_msgPool.empty() && message.size() <= state->m_poolMsgSize)
         {
-            // We exclusively own this pool slot now; safe to write off-strand.
-            auto& block = m_msgPool[idx];
+            size_t index = 0;
 
-            // Pool blocks are fixed-size (size == poolCap). Do NOT resize.
-            if (block.size() < poolCap)
+            if (state->TryAcquirePoolIndex(index))
             {
-                // Defensive: should not happen after InitialiseMsgPool().
-                block.resize(poolCap);
-            }
+                // Immediately record ownership of the pool slot.
+                w.kind      = PendingWrite::eKind::pool;
+                w.poolIndex = index;
 
-            if (!message.empty())
-            {
-                std::memcpy(block.data(), message.data(), message.size());
-            }
+                auto& block = state->m_msgPool[index];
 
-            w.kind      = PendingWrite::eKind::pool;
-            w.poolIndex = idx;
-            w.len       = message.size();
+                // Allocate the backing buffer on first use and retain it for reuse.
+                if (block.size() < state->m_poolMsgSize)
+                {
+                    block.resize(state->m_poolMsgSize);
+                }
+
+                if (!message.empty())
+                {
+                    std::memcpy(block.data(), message.data(), message.size());
+                }
+
+                return true;
+            }
         }
+
+        // Dynamic fallback when pooling is disabled,
+        // the message is oversized, or the pool is exhausted.
+        w.dyn = std::make_shared<defs::char_buffer_t>(message.begin(), message.end());
+
+        if (!state->m_msgPool.empty())
+        {
+            if (message.size() <= state->m_poolMsgSize)
+            {
+                state->m_poolFallbacks.fetch_add(1, std::memory_order_relaxed);
+            }
+            else
+            {
+                state->m_oversizedAllocations.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        return true;
     }
-
-    if (w.kind == PendingWrite::eKind::dynamic)
+    catch (...)
     {
-        try
-        {
-            w.dyn = std::make_shared<defs::char_buffer_t>(message.begin(), message.end()); // copy
-            w.len = w.dyn->size();
-        }
-        catch (...)
-        {
-            // Allocation failure: keep reservation accurate.
-            m_numUnsentAsyncMessages.fetch_sub(1, std::memory_order_acq_rel);
+        // RAII releases whichever resources were acquired.
+        w.Reset();
 
 #if defined(USE_SOCKET_DEBUG)
-            DEBUG_MESSAGE_EX_ERROR("Error allocating dynamic async send buffer, error: "
-                                   << boost::current_exception_diagnostic_information()
-                                   << ", for: " << m_endPoint.first << ":" << m_endPoint.second);
+        DEBUG_MESSAGE_EX_ERROR("Error preparing async send buffer, error: "
+                               << boost::current_exception_diagnostic_information()
+                               << ", for: " << m_endPoint.first << ":" << m_endPoint.second);
 #endif
-            return false;
-        }
-    }
 
-    return true;
+        return false;
+    }
 }
 
 size_t TcpConnection::ReceiveMessageReserveSize() const
@@ -954,13 +1187,6 @@ bool TcpConnection::IsReceiveSizeValid(size_t amountToRead) const
     }
 
     return true;
-}
-
-void TcpConnection::AbortReceiveOnStrand()
-{
-    m_closing.store(true, std::memory_order_release);
-
-    ProcessCloseSocket();
 }
 
 void TcpConnection::CheckCallbacks()
@@ -1045,7 +1271,7 @@ size_t TcpConnection::ProcessMessage(bool& clearMsgBuf)
     const auto message  = ReceivedMessage();
     const auto numBytes = m_checkBytesLeftToRead(message);
 
-    if (numBytes == 0)
+    if (numBytes == 0 && !IsClosing())
     {
         m_messageReceivedHandler(message);
     }
@@ -1058,7 +1284,7 @@ size_t TcpConnection::ProcessMessageEx(bool& clearMsgBuf)
     const auto message  = ReceivedMessage();
     const auto numBytes = m_checkBytesLeftToReadEx(message, m_endPoint.first, m_endPoint.second);
 
-    if (numBytes == 0)
+    if (numBytes == 0 && !IsClosing())
     {
         m_messageReceivedHandlerEx(message, m_endPoint.first, m_endPoint.second);
     }
@@ -1069,6 +1295,31 @@ size_t TcpConnection::ProcessMessageEx(bool& clearMsgBuf)
 defs::char_buf_cspan_t TcpConnection::ReceivedMessage() const
 {
     return defs::char_buf_cspan_t{m_messageBuffer.data(), m_messageSize};
+}
+
+bool TcpConnection::PostPreparedWrite(PendingWrite&& write)
+{
+    try
+    {
+#if BOOST_VERSION >= 106600
+        asio_compat::post(m_strand,
+                          EnqueuePreparedSendHandler(shared_from_this(), std::move(write)));
+#else
+        auto handler =
+            std::make_shared<EnqueuePreparedSendHandler>(shared_from_this(), std::move(write));
+
+        asio_compat::post(m_strand, [handler]() { (*handler)(); });
+#endif
+        return true;
+    }
+    catch (...)
+    {
+#if defined(HGL_SOCKET_DEBUG)
+        DEBUG_MESSAGE_EX_ERROR("Error posting asynchronous TCP send: "
+                               << boost::current_exception_diagnostic_information());
+#endif
+        return false;
+    }
 }
 
 } // namespace tcp

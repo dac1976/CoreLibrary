@@ -317,6 +317,61 @@ public:
      */
     bool SendMessageToServerSync(defs::connection_t const&  server,
                             defs::char_buf_cspan_t message);
+    /*!
+     * \brief Build an HGL frame from a raw payload in a leased TCP send
+     *        buffer and post it to the selected server.
+     * \param[in] server Server address and port.
+     * \param[in] message Non-empty payload to copy after the HGL header.
+     * \param[in] messageId Command ID to write into the header.
+     * \param[in] responseAddress Address and port for replies. If set to
+     *           defs::NULL_CONNECTION, uses the client's local TCP endpoint.
+     * \return True if the frame was posted for asynchronous sending. False if
+     *         no client or pool lease was available, or the frame could not be
+     *         built or posted.
+     * \note May create a client on demand. Pooling must be enabled and the
+     *       complete frame must fit in one slot.
+     */
+    bool SendMessageToServerPooledAsync(
+        defs::connection_t const& server, defs::char_buf_cspan_t message, int32_t messageId,
+        defs::connection_t const& responseAddress = defs::NULL_CONNECTION);
+
+    /*!
+     * \brief Serialise an object, build its HGL frame in a leased TCP send
+     *        buffer, and post it to the selected server.
+     * \tparam T Type of the object to serialise.
+     * \tparam A Output archive type. Defaults to serialize::archives::out_port_bin_t.
+     * \param[in] server Server address and port.
+     * \param[in] messageId Command ID to write into the header.
+     * \param[in] message Object to serialise.
+     * \param[in] responseAddress Address and port for replies. If set to
+     *           defs::NULL_CONNECTION, uses the client's local TCP endpoint.
+     * \return True if the frame was posted for asynchronous sending. False if
+     *         no client or pool lease was available, or serialisation, framing
+     *         or posting failed.
+     * \note May create a client on demand. Pooling must be enabled and the
+     *       complete frame must fit in one slot.
+     */
+    template <typename T, typename A = serialize::archives::out_port_bin_t>
+    bool SendMessageToServerPooledAsync(
+        defs::connection_t const& server, int32_t messageId, T const& message,
+        defs::connection_t const& responseAddress = defs::NULL_CONNECTION)
+    {
+        std::lock_guard<std::mutex> lock{m_mapMutex};
+
+        auto clientPtr = FindTcpClient(server);
+        if (!clientPtr)
+        {
+            clientPtr = CreateTcpClient(server);
+        }
+
+        if (!clientPtr)
+        {
+            return false;
+        }
+
+        return clientPtr->SendMessageToServerPooledAsync<T, A>(
+            messageId, message, responseAddress);
+    }
 
     /*! \brief Clear all TCP clients from list. */
     void ClearList();
@@ -336,6 +391,22 @@ public:
      * \return Number of unsent messages
      */
     size_t NumberOfUnsentAsyncMessages(const defs::connection_t& server) const;
+    /*!
+     * \brief Get async sending stats.
+     * \param[in] server - Target connection details.
+     * \return Stats object
+     */
+    AsyncSendStats GetAsyncSendStats(const defs::connection_t& server) const;
+    /*!
+     * \brief Get receive message pool statistics.
+     * \return Thread-safe snapshot of the receive pool statistics.
+     */
+    messages::MessagePoolStatistics GetRecvPoolStats(const defs::connection_t& server) const;
+
+    /*!
+     * \brief Reset receive message pool statistics.
+     */
+    void ResetRecvPoolStats(const defs::connection_t& server);
 
 private:
     /*!

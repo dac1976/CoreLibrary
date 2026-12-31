@@ -254,10 +254,64 @@ public:
      */
     bool SendMessageToServerSync(defs::char_buf_cspan_t message);
     /*!
+     * \brief Build an frame from a raw payload in a leased TCP send
+     *        buffer and post it to the server.
+     * \param[in] message Non-empty payload to copy after the HGL header.
+     * \param[in] commandId Command ID to write into the header.
+     * \param[in] msgId Message ID to write into the header. Defaults to 0.
+     * \param[in] packetId Packet ID to write into the header. Defaults to 0.
+     * \param[in] responseAddress Address and port for replies. If set to
+     *           defs::NULL_CONNECTION, uses the client's local TCP endpoint.
+     * \return True if the frame was posted for asynchronous sending. False if
+     *         a lease was unavailable or the frame could not be built or posted.
+     * \note Pooling must be enabled and the complete frame must fit in one slot.
+     */
+    bool SendMessageToServerPooledAsync(
+        defs::char_buf_cspan_t message, int32_t messageId,
+        const defs::connection_t& responseAddress = defs::NULL_CONNECTION);
+
+    /*!
+     * \brief Serialise an object, build its frame in a leased TCP send
+     *        buffer, and post it to the server.
+     * \tparam T Type of the object to serialise.
+     * \tparam A Output archive type. Defaults to serialize::archives::out_port_bin_t.
+     * \param[in] messageId Command ID to write into the header.
+     * \param[in] message Object to serialise.
+     * \param[in] responseAddress Address and port for replies. If set to
+     *           defs::NULL_CONNECTION, uses the client's local TCP endpoint.
+     * \return True if the frame was posted for asynchronous sending. False if
+     *         serialisation fails, a lease was unavailable, or the frame could
+     *         not be built or posted.
+     * \note Pooling must be enabled and the complete frame must fit in one slot.
+     */
+    template <typename T, typename A = serialize::archives::out_port_bin_t>
+    bool SendMessageToServerPooledAsync(
+        int32_t messageId, const T& message,
+        const defs::connection_t& responseAddress = defs::NULL_CONNECTION)
+    {
+        return m_tcpTypedClient.SendMessageToServerPooledAsync<T, A>(
+            messageCommand, message,responseAddress);
+    }
+    /*!
      * \brief Get number of unsent async messages.
      * \return Number of unsent messages
      */
     size_t NumberOfUnsentAsyncMessages() const;
+    /*!
+     * \brief Get async sending stats.
+     * \return Stats object
+     */
+    AsyncSendStats GetAsyncSendStats() const;
+    /*!
+     * \brief Get receive message pool statistics.
+     * \return Thread-safe snapshot of the receive pool statistics.
+     */
+    messages::MessagePoolStatistics GetRecvPoolStats() const;
+
+    /*!
+     * \brief Reset receive message pool statistics.
+     */
+    void ResetRecvPoolStats();
 
 private:
     /*! \brief Default message builder object of type asio::messages::MessageBuilder. */

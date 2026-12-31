@@ -24,6 +24,7 @@
  * \brief File containing TCP server class definition.
  */
 #include "Asio/TcpServer.h"
+#include "Asio/TcpConnections.h"
 #include "Asio/TcpConnection.h"
 #if defined(USE_SOCKET_DEBUG)
 #include "DebugLogging.h"
@@ -84,8 +85,16 @@ TcpServer::TcpServer(uint16_t listenPort,
 }
 
 TcpServer::~TcpServer()
-{
-    CloseAcceptor();
+    CloseAndDrainAcceptor();
+
+    try
+    {
+        m_clientConnections->CloseConnections();
+    }
+    catch (...)
+    {
+        // Best-effort connection cleanup after accept has drained.
+    }
 }
 
 void TcpServer::SetOnCloseCallback(defs::on_close_t const& onClose)
@@ -97,7 +106,12 @@ auto TcpServer::GetServerDetailsForClient(const defs::connection_t& client) cons
     -> defs::connection_t
 {
     return client == defs::NULL_CONNECTION ? std::make_pair("0.0.0.0", m_listenPort)
-                                     : m_clientConnections->GetLocalEndForRemoteEnd(client);
+                                           : m_clientConnections->GetLocalEndForRemoteEnd(client);
+}
+
+bool TcpServer::ServerDetailsExistForClient(const defs::connection_t& client) const
+{
+    return m_clientConnections->LocalEndExistsForRemoteEnd(client);
 }
 
 uint16_t TcpServer::ListenPort() const
@@ -110,41 +124,76 @@ size_t TcpServer::NumberOfClients() const
     return m_clientConnections->Size();
 }
 
+void TcpServer::CloseAndDrainAcceptor()
+{
+    if (m_acceptDrained)
+    {
+        auto drained = m_acceptDrained;
+
+        asio_compat::post(m_strand, [this] { ProcessCloseAcceptor(); });
+        drained->Wait();
+
+        m_acceptor.reset();
+        m_acceptDrained.reset();
+    }
+}
+
 void TcpServer::CloseAcceptor()
 {
-    // Close acceptor on the strand to serialize with AcceptConnection/AcceptHandler
-    if (m_acceptor && m_acceptor->is_open())
-    {
-        // Dispatch for maximum safety, in case CloseAcceptor is called via work
-        // posted to an io_service thread from elsewhere.
-        asio_compat::dispatch(m_strand, boost::bind(&TcpServer::ProcessCloseAcceptor, this));
-
-        m_closedEvent.Wait();
-    }
-
-    // Close all client sockets after acceptor shutdown is sequenced
+    CloseAndDrainAcceptor();
     m_clientConnections->CloseConnections();
 }
 
 void TcpServer::OpenAcceptor()
 {
-    if (!m_acceptor || !m_acceptor->is_open())
+    if (m_acceptDrained)
     {
-        m_acceptor.reset(new boost_tcp_acceptor_t(
-            m_ioService, boost_tcp_t::endpoint(boost_tcp_t::v4(), m_listenPort)));
+        return;
+    }
 
-        asio_compat::post(m_strand, boost::bind(&TcpServer::AcceptConnection, this));
+    auto drained = std::make_shared<SyncEvent>(eNotifyType::signalAllThreads,
+                                               eResetCondition::manualReset,
+                                               eIntialCondition::notSignalled);
+
+    m_acceptor.reset(new boost_tcp_acceptor_t(
+        m_ioService, boost_tcp_t::endpoint(boost_tcp_t::v4(), m_listenPort)));
+
+    m_acceptClosing = false;
+    m_acceptPending = false;
+    m_acceptDrained = drained;
+
+    try
+    {
+        asio_compat::post(m_strand, [this] { AcceptConnection(); });
+    }
+    catch (...)
+    {
+        m_acceptDrained.reset();
+        m_acceptor.reset();
+        throw;
     }
 }
 
-bool TcpServer::SendMessageToClientAsync(const defs::connection_t&  client,
-                                        defs::char_buf_cspan_t message) const
+bool TcpServer::SendMessageToClientAsync(const defs::connection_t& client,
+                                         defs::char_buf_cspan_t    message) const
 {
     return m_clientConnections->SendMessageAsync(client, message);
 }
 
-bool TcpServer::SendMessageToClientSync(const defs::connection_t&  client,
-                                        defs::char_buf_cspan_t message) const
+TcpConnection::SendBuffer TcpServer::AcquireAsyncSendBuffer(const defs::connection_t& client,
+                                                            size_t wireBytes) const
+{
+    return m_clientConnections->AcquireAsyncSendBuffer(client, wireBytes);
+}
+
+bool TcpServer::SendMessageToClientAsync(const defs::connection_t& client,
+                                         TcpConnection::SendBuffer buffer) const
+{
+    return m_clientConnections->SendMessageAsync(client, std::move(buffer));
+}
+
+bool TcpServer::SendMessageToClientSync(const defs::connection_t& client,
+                                        defs::char_buf_cspan_t    message) const
 {
     return m_clientConnections->SendMessageSync(client, message);
 }
@@ -159,6 +208,11 @@ size_t TcpServer::NumberOfUnsentAsyncMessages(const defs::connection_t& client) 
     return m_clientConnections->NumberOfUnsentAsyncMessages(client);
 }
 
+AsyncSendStats TcpServer::GetAsyncSendStats(const defs::connection_t& client) const
+{
+    return m_clientConnections->GetAsyncSendStats(client);
+}
+
 bool TcpServer::IsConnected(const defs::connection_t& client) const
 {
     return m_clientConnections->IsConnected(client);
@@ -166,6 +220,11 @@ bool TcpServer::IsConnected(const defs::connection_t& client) const
 
 void TcpServer::AcceptConnection()
 {
+    if (m_acceptClosing)
+    {
+        return;
+    }
+
     auto connection = std::make_shared<TcpConnection>(m_ioService,
                                                       m_clientConnections,
                                                       m_checkBytesLeftToRead,
@@ -178,11 +237,22 @@ void TcpServer::AcceptConnection()
         asio_compat::wrap(
             m_strand,
             boost::bind(&TcpServer::AcceptHandler, this, connection, boost_placeholders::error)));
+
+    m_acceptPending = true;
 }
 
 void TcpServer::AcceptHandler(const defs::tcp_conn_ptr_t&  connection,
                               const boost_sys::error_code& error)
 {
+    m_acceptPending = false;
+
+    if (m_acceptClosing)
+    {
+        auto drained = m_acceptDrained;
+        drained->Signal();
+        return;
+    }
+
     // If accept succeeded, start async reads on the new connection
     if (!error)
     {
@@ -190,9 +260,10 @@ void TcpServer::AcceptHandler(const defs::tcp_conn_ptr_t&  connection,
         auto                  rep = connection->Socket().remote_endpoint(ec);
         if (!ec)
         {
+
             auto endpoint = std::make_pair(rep.address().to_string(), rep.port());
-            
-			if (connection->ApplySocketOptions(endpoint))
+
+            if (connection->ApplySocketOptions(endpoint))
             {
                 connection->StartAsyncRead(endpoint);
             }
@@ -202,7 +273,6 @@ void TcpServer::AcceptHandler(const defs::tcp_conn_ptr_t&  connection,
 #if defined(USE_SOCKET_DEBUG)
             DEBUG_MESSAGE_EX_ERROR("Failed to get remote endpoint in AccepHandler.");
 #endif
-            return;
         }
     }
 
@@ -217,13 +287,16 @@ void TcpServer::AcceptHandler(const defs::tcp_conn_ptr_t&  connection,
 
 void TcpServer::ProcessCloseAcceptor()
 {
-    if (m_acceptor && m_acceptor->is_open())
-    {
-        boost_sys::error_code ec;
-        m_acceptor->close(ec); // avoid exceptions
-    }
+    m_acceptClosing = true;
 
-    m_closedEvent.Signal();
+    boost_sys::error_code ec;
+    m_acceptor->close(ec);
+
+    if (!m_acceptPending)
+    {
+        auto drained = m_acceptDrained;
+        drained->Signal();
+    }
 }
 
 } // namespace tcp

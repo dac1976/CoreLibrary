@@ -114,6 +114,12 @@ public:
      */
     defs::connection_t GetServerDetailsForClient(const defs::connection_t& client) const;
     /*!
+     * \brief Retrieve this server's connection details for a given client.
+     * \param[in] client - A client's connection details.
+     * \return boolean to denote of conenction exists
+     */
+    bool ServerDetailsExistForClient(const defs::connection_t& client) const;
+    /*!
      * \brief Retrieve this server's listen port.
      * \return The listen port.
      */
@@ -345,6 +351,44 @@ public:
     bool SendMessageToClientSync(const defs::connection_t&  client,
                             defs::char_buf_cspan_t message) const;
     /*!
+     * \brief Build a raw payload into a leased TCP send buffer and post it to a client.
+     * \param[in] client Target client's connection details.
+     * \param[in] message Non-empty payload to copy after the HGL header.
+     * \param[in] messageId Command ID to write into the header.
+     * \param[in] responseAddress Address and port for replies. If set to
+     *           defs::NULL_CONNECTION, uses the server's local endpoint for this connection.
+     * \return True if the frame was posted for asynchronous sending. False if
+     *         a lease was unavailable or the frame could not be built or posted.
+     * \note Pooling must be enabled and the complete frame must fit in one slot.
+     */
+    bool SendMessageToClientPooledAsync(
+        const defs::connection_t& client, defs::char_buf_cspan_t message, int32_t messageId,
+        const defs::connection_t& responseAddress = defs::NULL_CONNECTION) const;
+
+    /*!
+     * \brief Serialise an object, build its HGL frame in a leased TCP send
+     *        buffer, and post it to a client.
+     * \tparam T Type of the object to serialise.
+     * \tparam A Output archive type. Defaults to serialize::archives::out_port_bin_t.
+     * \param[in] client Target client's connection details.
+     * \param[in] messageId Command ID to write into the header.
+     * \param[in] message Object to serialise.
+     * \param[in] responseAddress Address and port for replies. If set to
+     *           defs::NULL_CONNECTION, uses the server's local endpoint for this connection.
+     * \return True if the frame was posted for asynchronous sending. False if
+     *         serialisation fails, a lease was unavailable, or the frame could
+     *         not be built or posted.
+     * \note Pooling must be enabled and the complete frame must fit in one slot.
+     */
+    template <typename T, typename A = serialize::archives::out_port_bin_t>
+    bool SendMessageToClientPooledAsync(
+        const defs::connection_t& client, int32_t messageId, const T& message,
+        const defs::connection_t& responseAddress = defs::NULL_CONNECTION) const
+    {
+        return m_tcpTypedServer.SendMessageToClientPooledAsync<T, A>(
+            client, messageId, message, responseAddress);
+    }
+    /*!
      * \brief Send a message buffer to all clients asynchronously.
      * \param[in] message - Message buffer.
      * \return Returns true if posted async message, retruns false if failed to post message.
@@ -360,14 +404,28 @@ public:
      * \return Number of unsent messages
      */
     size_t NumberOfUnsentAsyncMessages(const defs::connection_t& client) const;
-
+    /*!
+     * \brief Get async sending stats.
+     * \param[in] client - Target connection details.
+     * \return Stats object
+     */
+    AsyncSendStats GetAsyncSendStats(const defs::connection_t& client) const;
     /*!
      * \brief Tells if a given client is currently connected to the server
      * \param[in] target - Target connection details.
      * \return true if connected, false if not
      */
     bool IsConnected(const defs::connection_t& client) const;
+    /*!
+     * \brief Get receive message pool statistics.
+     * \return Thread-safe snapshot of the receive pool statistics.
+     */
+    messages::MessagePoolStatistics GetRecvPoolStats() const;
 
+    /*!
+     * \brief Reset receive message pool statistics.
+     */
+    void ResetRecvPoolStats();
 private:
     /*! \brief Default message builder object of type asio::messages::MessageBuilder. */
     messages::MessageBuilder m_messageBuilder{};

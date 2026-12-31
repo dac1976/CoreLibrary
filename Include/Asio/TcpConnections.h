@@ -28,6 +28,7 @@
 #define TCPCONNECTIONS
 
 #include "AsioDefines.h"
+#include "TcpConnection.h"
 #include <map>
 #include <mutex>
 
@@ -40,9 +41,6 @@ namespace asio
 /*! \brief The tcp namespace. */
 namespace tcp
 {
-
-/*! \brief Forward declaration of TCP connection class. */
-class TcpConnection;
 
 /*!
  * \brief TCP connections class to manage the TcpConnection objects.
@@ -98,16 +96,37 @@ public:
      * \param[in] message - Message buffer to send.
      * \return Returns true if posted async message, retruns false if failed to post message.
      */
-    bool SendMessageAsync(const defs::connection_t&  target,
-                          defs::char_buf_cspan_t message) const;
+    bool SendMessageAsync(const defs::connection_t& target, defs::char_buf_cspan_t message) const;
+    /*!
+     * \brief Acquire the next avaiable send buffer fro mthe async send pool to use in external
+     * caller to build message.
+     * \param[in] target - Target connection details.
+     * \param[in] wireBytes - required message size.
+     * \return SendBUffer object.
+     *
+     * NOTE: this apprach is more performant then the usual send async because it allows the
+     * external caller to fill the TcpConnection message pool item's memory directly, reducing
+     * temporary buffers and copying.
+     */
+    TcpConnection::SendBuffer AcquireAsyncSendBuffer(const defs::connection_t& target,
+                                                     size_t                    wireBytes);
+    /*!
+     * \brief Send using TCP async a filled out SendBuffer.
+     * \param[in] message - Message buffer to send; must be passed in as std::move(buffer).
+     * \return Success flag
+     *
+     * NOTE: this apprach is more performant then the usual send async because it allows the
+     * external caller to fill the TcpConnection message pool item's memory directly, reducing
+     * temporary buffers and copying.
+     */
+    bool SendMessageAsync(const defs::connection_t& target, TcpConnection::SendBuffer buffer);
     /*!
      * \brief Send a synchronous message.
      * \param[in] target - Target connection details.
      * \param[in] message - Message buffer to send.
      * \return True if sent successfully, false otherwise.
      */
-    bool SendMessageSync(const defs::connection_t&  target,
-                         defs::char_buf_cspan_t message) const;
+    bool SendMessageSync(const defs::connection_t& target, defs::char_buf_cspan_t message) const;
     /*!
      * \brief Send an asynchronous message to all connections.
      * \param[in] message - Message buffer to send.
@@ -122,11 +141,23 @@ public:
      */
     defs::connection_t GetLocalEndForRemoteEnd(const defs::connection_t& remoteEnd) const;
     /*!
+     * \brief Get the connection details for one of the remote connections.
+     * \param[in] remoteEnd - Remote end's connection details.
+     * \return boolean to say if connection exists.
+     */
+    bool LocalEndExistsForRemoteEnd(const defs::connection_t& remoteEnd) const;
+    /*!
      * \brief Get number of unsent async messages.
      * \param[in] target - Target connection details.
      * \return Number of unsent messages
      */
     size_t NumberOfUnsentAsyncMessages(const defs::connection_t& target) const;
+    /*!
+     * \brief Get async sending stats.
+     * \param[in] target - Target connection details.
+     * \return Stats object
+     */
+    AsyncSendStats GetAsyncSendStats(const defs::connection_t& target) const;
 
     /*!
      * \brief Tells if a given client is currently connected ot the server

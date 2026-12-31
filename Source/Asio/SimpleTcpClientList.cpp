@@ -272,6 +272,29 @@ bool SimpleTcpClientList::SendMessageToServerSync(defs::connection_t const& serv
     return success;
 }
 
+bool SimpleTcpClientList::SendMessageToServerPooledAsync(defs::connection_t const& server,
+                                                         defs::char_buf_cspan_t    message,
+                                                         int32_t messageCmd, int32_t messageId,
+                                                         int32_t                   packetId,
+                                                         defs::connection_t const& responseAddress)
+{
+    std::lock_guard<std::mutex> lock{m_mapMutex};
+
+    auto clientPtr = FindTcpClient(server);
+    if (!clientPtr)
+    {
+        clientPtr = CreateTcpClient(server);
+    }
+
+    if (!clientPtr)
+    {
+        return false;
+    }
+
+    return clientPtr->SendMessageToServerPooledAsync(
+        message, messageCmd, messageId, packetId, responseAddress);
+}
+
 auto SimpleTcpClientList::CreateTcpClient(defs::connection_t const& server) -> client_ptr_t
 {
     client_ptr_t clientPtr;
@@ -348,6 +371,47 @@ size_t SimpleTcpClientList::NumberOfUnsentAsyncMessages(const defs::connection_t
     }
 
     return 0;
+}
+
+AsyncSendStats SimpleTcpClientList::GetAsyncSendStats(const defs::connection_t& server) const
+{
+    std::lock_guard<std::mutex> lock(m_mapMutex);
+
+    auto clientPtr = FindTcpClient(server);
+
+    if (clientPtr)
+    {
+        return clientPtr->GetAsyncSendStats();
+    }
+
+    return AsyncSendStats{};
+}
+
+messages::MessagePoolStatistics
+SimpleTcpClientList::GetRecvPoolStats(const defs::connection_t& server) const
+{
+    std::lock_guard<std::mutex> lock(m_mapMutex);
+
+    auto clientPtr = FindTcpClient(server);
+
+    if (clientPtr)
+    {
+        return clientPtr->GetRecvPoolStats();
+    }
+
+    return messages::MessagePoolStatistics{};
+}
+
+void SimpleTcpClientList::ResetRecvPoolStats(const defs::connection_t& server)
+{
+    std::lock_guard<std::mutex> lock(m_mapMutex);
+
+    auto clientPtr = FindTcpClient(server);
+
+    if (clientPtr)
+    {
+        clientPtr->ResetRecvPoolStats();
+    }
 }
 
 } // namespace tcp

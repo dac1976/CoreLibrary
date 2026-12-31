@@ -30,6 +30,7 @@
 #include <mutex>
 #include <list>
 #include "AsioDefines.h"
+#include "TcpConnection.h"
 
 /*! \brief The core_lib namespace. */
 namespace core_lib
@@ -174,6 +175,32 @@ namespace core_lib
                 bool SendMessageToServerAsync(defs::connection_t const &server,
                                               defs::char_buf_cspan_t message);
                 /*!
+			     * \brief Acquire the next avaiable send buffer from the async send pool to use in external
+			     * caller to build message.
+			     * \param[in] server - Connection object describing server's address and port.
+			     * \param[in] wireBytes - required message size.
+			     * \return SendBUffer object.
+			     *
+			     * NOTE: this apprach is more performant then the usual send async because it allows the
+			     * external caller to fill the TcpConnection message pool item's memory directly, reducing
+			     * temporary buffers and copying.
+			     */
+			    TcpConnection::SendBuffer AcquireAsyncSendBuffer(defs::connection_t const& server,
+			                                                     size_t                    wireBytes);
+			    /*!
+			     * \brief Send using TCP async a filled out SendBuffer.
+			     * \param[in] server - Connection object describing server's address and port.
+			     * \param[in] message - Message buffer to send; must be passed in as std::move(buffer).
+			     * \return Success flag
+			     *
+			     * NOTE: this apprach is more performant then the usual send async because it allows the
+			     * external caller to fill the TcpConnection message pool item's memory directly, reducing
+			     * temporary buffers and copying.
+			     */
+			    bool SendMessageToServerAsync(defs::connection_t const& server,
+			                                  TcpConnection::SendBuffer buffer);
+
+                /*!
                  * \brief Send a message buffer to the server synchronously.
                  * \param[in] server - Connection object describing server's address and port.
                  * \param[in] message - Message buffer.
@@ -200,6 +227,12 @@ namespace core_lib
                  * \return Number of unsent messages
                  */
                 size_t NumberOfUnsentAsyncMessages(const defs::connection_t &server) const;
+                /*!
+			     * \brief Get async sending stats.
+			     * \param[in] server - Target connection details.
+			     * \return Stats object
+			     */
+			    AsyncSendStats GetAsyncSendStats(const defs::connection_t& server) const;
 
             private:
                 /*!

@@ -28,7 +28,6 @@
 #include "Asio/TcpConnections.h"
 #include <sstream>
 #include <boost/exception/all.hpp>
-#include "Asio/TcpConnection.h"
 
 namespace core_lib
 {
@@ -77,9 +76,17 @@ void TcpConnections::Remove(const defs::tcp_conn_ptr_t& connection)
         {
             if (it->second.get() == c)
             {
-                key = it->first;         // copy key *before* erase
-                m_connections.erase(it); // erase invalidates only 'it'
-                onClose = m_onClose;     // copy callback under lock
+                try
+                {
+                    key     = it->first;
+                    onClose = m_onClose;
+                }
+                catch (...)
+                {
+                    onClose = defs::on_close_t{};
+                }
+
+                m_connections.erase(it);
                 break;
             }
         }
@@ -111,21 +118,26 @@ void TcpConnections::CloseConnections()
     {
         std::lock_guard<std::mutex> lock{m_mutex};
         snapshot.reserve(m_connections.size());
-        for (auto const& kv : m_connections)
+
+        for (auto const& entry : m_connections)
         {
-            snapshot.push_back(kv.second);
+            snapshot.push_back(entry.second);
         }
     }
 
-    // Close outside the mutex. Each connection should call Remove() once.
-    for (auto const& c : snapshot)
+    for (auto const& connection : snapshot)
     {
-        c->CloseConnection(); // blocking
+        connection->CloseConnectionAsync();
+    }
+
+    for (auto const& connection : snapshot)
+    {
+        connection->CloseConnection();
     }
 }
 
-bool TcpConnections::SendMessageAsync(const defs::connection_t&  target,
-                                      defs::char_buf_cspan_t message) const
+bool TcpConnections::SendMessageAsync(const defs::connection_t& target,
+                                      defs::char_buf_cspan_t    message) const
 {
     defs::tcp_conn_ptr_t conn;
 
@@ -145,8 +157,51 @@ bool TcpConnections::SendMessageAsync(const defs::connection_t&  target,
     return conn->SendMessageAsync(message);
 }
 
-bool TcpConnections::SendMessageSync(const defs::connection_t&  target,
-                                     defs::char_buf_cspan_t message) const
+TcpConnection::SendBuffer TcpConnections::AcquireAsyncSendBuffer(const defs::connection_t& target,
+                                                                 size_t wireBytes)
+{
+
+    defs::tcp_conn_ptr_t conn;
+
+    // Reduce mutex scope: find and copy the shared_ptr, then unlock.
+    {
+        std::lock_guard<std::mutex> lock{m_mutex};
+        auto                        it = m_connections.find(target);
+
+        if (it == m_connections.end())
+        {
+            return {};
+        }
+
+        conn = it->second;
+    }
+
+    return conn->AcquireAsyncSendBuffer(wireBytes);
+}
+
+bool TcpConnections::SendMessageAsync(const defs::connection_t& target,
+                                      TcpConnection::SendBuffer buffer)
+{
+    defs::tcp_conn_ptr_t conn;
+
+    // Reduce mutex scope: find and copy the shared_ptr, then unlock.
+    {
+        std::lock_guard<std::mutex> lock{m_mutex};
+        auto                        it = m_connections.find(target);
+
+        if (it == m_connections.end())
+        {
+            return false;
+        }
+
+        conn = it->second;
+    }
+
+    return conn->SendMessageAsync(std::move(buffer));
+}
+
+bool TcpConnections::SendMessageSync(const defs::connection_t& target,
+                                     defs::char_buf_cspan_t    message) const
 {
     defs::tcp_conn_ptr_t conn;
 
@@ -211,11 +266,41 @@ auto TcpConnections::GetLocalEndForRemoteEnd(const defs::connection_t& remoteEnd
     if (ec)
     {
         std::ostringstream ssErr;
-        ssErr << "local_endpoint failed: " << ec.message();
+        ssErr << "local_endpoint failed: " << ec.message() << ", " << ec.category().name() << ", "
+              << ec.value();
         BOOST_THROW_EXCEPTION(std::runtime_error(ssErr.str()));
     }
 
     return std::make_pair(lep.address().to_string(), lep.port());
+}
+
+bool TcpConnections::LocalEndExistsForRemoteEnd(const defs::connection_t& remoteEnd) const
+{
+    defs::tcp_conn_ptr_t conn;
+
+    // Reduce mutex scope: grab the connection pointer then release lock.
+    {
+        std::lock_guard<std::mutex> lock{m_mutex};
+        auto                        it = m_connections.find(remoteEnd);
+
+        if (it == m_connections.end())
+        {
+            return false;
+        }
+
+        conn = it->second;
+    }
+
+    boost_sys::error_code ec;
+    auto                  lep = conn->Socket().local_endpoint(ec);
+    (void)lep;
+
+    if (ec)
+    {
+        return false;
+    }
+
+    return true;
 }
 
 size_t TcpConnections::NumberOfUnsentAsyncMessages(const defs::connection_t& target) const
@@ -234,6 +319,24 @@ size_t TcpConnections::NumberOfUnsentAsyncMessages(const defs::connection_t& tar
     }
 
     return conn->NumberOfUnsentAsyncMessages();
+}
+
+AsyncSendStats TcpConnections::GetAsyncSendStats(const defs::connection_t& target) const
+{
+    defs::tcp_conn_ptr_t connection;
+
+    {
+        std::lock_guard<std::mutex> lock{m_mutex};
+        const auto                  it = m_connections.find(target);
+        if (it == m_connections.end())
+        {
+            return {};
+        }
+
+        connection = it->second;
+    }
+
+    return connection->GetAsyncSendStats();
 }
 
 bool TcpConnections::IsConnected(const defs::connection_t& client) const

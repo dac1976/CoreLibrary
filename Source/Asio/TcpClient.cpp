@@ -25,6 +25,7 @@
  */
 
 #include "Asio/TcpClient.h"
+#include "Asio/TcpConnections.h"
 #include "Asio/TcpConnection.h"
 
 namespace core_lib
@@ -79,7 +80,14 @@ TcpClient::TcpClient(defs::connection_t const&                  server,
 
 TcpClient::~TcpClient()
 {
-    CloseConnection();
+    try
+    {
+        CloseConnection();
+    }
+    catch (...)
+    {
+        // Best-effort destructor cleanup.
+    }
 }
 
 auto TcpClient::ServerConnection() const -> defs::connection_t
@@ -122,6 +130,26 @@ bool TcpClient::SendMessageToServerAsync(defs::char_buf_cspan_t message)
     return false;
 }
 
+TcpConnection::SendBuffer TcpClient::AcquireAsyncSendBuffer(size_t wireBytes)
+{
+    if (CheckAndCreateConnection())
+    {
+        return m_serverConnection->AcquireAsyncSendBuffer(m_server, wireBytes);
+    }
+
+    return {};
+}
+
+bool TcpClient::SendMessageToServerAsync(TcpConnection::SendBuffer buffer)
+{
+    if (!buffer)
+    {
+        return false;
+    }
+
+    return m_serverConnection->SendMessageAsync(m_server, std::move(buffer));
+}
+
 bool TcpClient::SendMessageToServerSync(defs::char_buf_cspan_t message)
 {
     if (CheckAndCreateConnection())
@@ -135,6 +163,11 @@ bool TcpClient::SendMessageToServerSync(defs::char_buf_cspan_t message)
 size_t TcpClient::NumberOfUnsentAsyncMessages() const
 {
     return m_serverConnection->NumberOfUnsentAsyncMessages(m_server);
+}
+
+AsyncSendStats TcpClient::GetAsyncSendStats() const
+{
+    return m_serverConnection->GetAsyncSendStats(m_server);
 }
 
 void TcpClient::CreateConnection()

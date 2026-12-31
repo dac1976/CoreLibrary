@@ -170,6 +170,15 @@ public:
         return m_tcpServer.GetServerDetailsForClient(client);
     }
     /*!
+     * \brief Retrieve this server's connection details for a given client.
+     * \param[in] client - A client's connection details.
+     * \return boolean to denote of conenction exists
+     */
+    bool ServerDetailsExistForClient(const defs::connection_t& client) const
+    {
+        return m_tcpServer.ServerDetailsExistForClient(client);
+    }
+    /*!
      * \brief Retrieve this server's listen port.
      * \return The listen port.
      */
@@ -576,6 +585,130 @@ public:
             return false;
         }
     }
+    
+    /*!
+     * \brief Build an frame in a leased TCP send buffer and post it to a client.
+     * \param[in] client Target client's connection details.
+     * \param[in] message Non-empty payload to copy after the HGL header.
+     * \param[in] messageId Command ID to write into the header.
+     * \param[in] responseAddress Address and port for replies. If set to
+     *           defs::NULL_CONNECTION, uses the server's local endpoint for client.
+     * \return True if the frame was posted for asynchronous sending. False if
+     *         the payload is invalid, a lease is unavailable, or the frame
+     *         could not be built or posted.
+     * \note Pooling must be enabled and the complete frame must fit in one slot.
+     */
+    bool SendMessageToClientPooledAsync(
+        const defs::connection_t& client, defs::char_buf_cspan_t message, int32_t messageId,
+        const defs::connection_t& responseAddress = defs::NULL_CONNECTION) const
+    {
+        const size_t headerBytes  = sizeof(defs::MessageHeader);
+        const size_t maxWireBytes = (std::numeric_limits<uint32_t>::max)();
+
+        if (message.empty() || message.size() > maxWireBytes - headerBytes)
+        {
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lock{m_sendMutex};
+
+        try
+        {
+            auto buffer = m_tcpServer.AcquireAsyncSendBuffer(client, headerBytes + message.size());
+
+            if (!buffer)
+            {
+                return false;
+            }
+
+            const auto fallbackResponseAddress = (responseAddress == defs::NULL_CONNECTION)
+                                                     ? GetServerDetailsForClient(client)
+                                                     : defs::NULL_CONNECTION;
+
+            const defs::char_buf_span_t destination{buffer.Data(), buffer.Size()};
+
+            if (!messages::BuildMessageInto(destination,
+                                            message,
+                                            messageId,
+                                            responseAddress,
+                                            fallbackResponseAddress,
+                                            m_messageBuilder))
+            {
+                return false;
+            }
+
+            return m_tcpServer.SendMessageToClientAsync(client, std::move(buffer));
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    /*!
+     * \brief Serialise an object, build its frame in a leased TCP send buffer,
+     *        and post it to a client.
+     *
+     * The builder serialises the object into its scratch buffer, then acquires
+     * destination storage once the exact frame size is known.
+     *
+     * \tparam T Type of the object to serialise.
+     * \tparam A Output archive type. Defaults to serialize::archives::out_port_bin_t.
+     * \param[in] client Target client's connection details.
+     * \param[in] messageId Command ID to write into the header.
+     * \param[in] message Object to serialise.
+     * \param[in] responseAddress Address and port for replies. If set to
+     *           defs::NULL_CONNECTION, uses the server's local endpoint for client.
+     * \return True if the frame was posted for asynchronous sending. False if
+     *         serialisation fails, a lease is unavailable, or the frame could
+     *         not be built or posted.
+     * \note Pooling must be enabled and the complete frame must fit in one slot.
+     */
+    template <typename T, typename A = serialize::archives::out_port_bin_t>
+    bool SendMessageToClientPooledAsync(
+        const defs::connection_t& client, int32_t messageId, const T& message,
+        const defs::connection_t& responseAddress = defs::NULL_CONNECTION) const
+    {
+        std::lock_guard<std::mutex> lock{m_sendMutex};
+
+        try
+        {
+            const auto fallbackResponseAddress = (responseAddress == defs::NULL_CONNECTION)
+                                                     ? GetServerDetailsForClient(client)
+                                                     : defs::NULL_CONNECTION;
+
+            TcpConnection::SendBuffer buffer;
+
+            const bool built = messages::BuildMessageInto<T, A>(
+                messageId,
+                message,
+                responseAddress,
+                fallbackResponseAddress,
+                m_messageBuilder,
+                [&](size_t wireBytes) -> defs::char_buf_span_t
+                {
+                    buffer = m_tcpServer.AcquireAsyncSendBuffer(client, wireBytes);
+
+                    if (!buffer)
+                    {
+                        return {};
+                    }
+
+                    return defs::char_buf_span_t(buffer.Data(), buffer.Size());
+                });
+
+            if (!built)
+            {
+                return false;
+            }
+
+            return m_tcpServer.SendMessageToClientAsync(client, std::move(buffer));
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
     /*!
      * \brief Get number of unsent async messages.
      * \param[in] client - Target connection details.
@@ -584,6 +717,16 @@ public:
     size_t NumberOfUnsentAsyncMessages(const defs::connection_t& client) const
     {
         return m_tcpServer.NumberOfUnsentAsyncMessages(client);
+    }
+    
+    /*!
+     * \brief Get async sending stats.
+     * \param[in] client - Target connection details.
+     * \return Stats object
+     */
+    AsyncSendStats GetAsyncSendStats(const defs::connection_t& client) const
+    {
+        return m_tcpServer.GetAsyncSendStats(client);
     }
 
     /*!

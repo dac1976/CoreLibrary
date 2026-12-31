@@ -63,22 +63,31 @@ TcpClientList::TcpClientList(defs::check_bytes_left_to_read_t const& checkBytesL
 
 TcpClientList::~TcpClientList()
 {
-    CloseConnections();
+    try
+    {
+        CloseConnections();
+    }
+    catch (...)
+    {
+        // Best-effort destructor cleanup.
+    }
 }
 
 auto TcpClientList::ServerConnection(defs::connection_t const& clientConn) const
     -> defs::connection_t
 {
-    std::lock_guard<std::mutex> lock(m_mapMutex);
-
     defs::connection_t server{defs::NULL_CONNECTION};
 
-    for (auto& client : m_clientMap)
     {
-        if (clientConn == client.second->GetClientDetailsForServer())
+        std::lock_guard<std::mutex> lock(m_mapMutex);
+
+        for (auto& client : m_clientMap)
         {
-            server = client.second->ServerConnection();
-            break;
+            if (clientConn == client.second->GetClientDetailsForServer())
+            {
+                server = client.second->ServerConnection();
+                break;
+            }
         }
     }
 
@@ -87,88 +96,111 @@ auto TcpClientList::ServerConnection(defs::connection_t const& clientConn) const
 
 bool TcpClientList::Connected(defs::connection_t const& server) const
 {
-    std::lock_guard<std::mutex> lock(m_mapMutex);
+    client_ptr_t clientPtr;
 
-    bool connected = false;
-    auto clientPtr = FindTcpClient(server);
-
-    if (clientPtr != nullptr)
     {
-        connected = clientPtr->Connected();
+        std::lock_guard<std::mutex> lock(m_mapMutex);
+        clientPtr = FindTcpClient(server);
     }
 
-    return connected;
+    if (clientPtr)
+    {
+        return clientPtr->Connected();
+    }
+
+    return false;
 }
 
 auto TcpClientList::GetClientDetailsForServer(defs::connection_t const& server) const
     -> defs::connection_t
 {
-    std::lock_guard<std::mutex> lock(m_mapMutex);
+    client_ptr_t clientPtr;
 
-    defs::connection_t client{defs::NULL_CONNECTION};
-    auto               clientPtr = FindTcpClient(server);
-
-    if (clientPtr != nullptr)
     {
-        client = clientPtr->GetClientDetailsForServer();
+        std::lock_guard<std::mutex> lock(m_mapMutex);
+        clientPtr = FindTcpClient(server);
     }
 
-    return client;
+    if (clientPtr)
+    {
+        return clientPtr->GetClientDetailsForServer();
+    }
+
+    return defs::NULL_CONNECTION;
 }
 
 void TcpClientList::CloseConnection(defs::connection_t const& server)
 {
-    std::lock_guard<std::mutex> lock(m_mapMutex);
+    client_ptr_t clientPtr;
 
-    auto clientPtr = FindTcpClient(server);
+    {
+        std::lock_guard<std::mutex> lock{m_mapMutex};
+        auto                        it = m_clientMap.find(server);
 
-    if (clientPtr != nullptr)
+        if (it == m_clientMap.end())
+        {
+            return;
+        }
+
+        clientPtr = it->second;
+        m_clientMap.erase(it);
+    }
+
+    if (clientPtr)
     {
         clientPtr->CloseConnection();
-
-        m_clientMap.erase(server);
     }
 }
 
 void TcpClientList::CloseConnections()
 {
-    std::lock_guard<std::mutex> lock(m_mapMutex);
+    client_map_t clients;
 
-    for (auto& client : m_clientMap)
     {
-        client.second->CloseConnection();
+        std::lock_guard<std::mutex> lock{m_mapMutex};
+        clients.swap(m_clientMap);
     }
 
-    m_clientMap.clear();
+    for (auto const& entry : clients)
+    {
+        entry.second->CloseConnection();
+    }
 }
 
 bool TcpClientList::CreateConnectionToServer(defs::connection_t const& server)
 {
-    std::lock_guard<std::mutex> lock(m_mapMutex);
+    client_ptr_t clientPtr;
 
-    auto clientPtr = FindTcpClient(server);
-
-    if (clientPtr == nullptr)
     {
-        clientPtr = CreateTcpClient(server);
+        std::lock_guard<std::mutex> lock(m_mapMutex);
+
+        clientPtr = FindTcpClient(server);
+
+        if (!clientPtr)
+        {
+            clientPtr = CreateTcpClient(server);
+        }
     }
 
     return static_cast<bool>(clientPtr);
 }
 
-bool TcpClientList::SendMessageToServerAsync(defs::connection_t const&  server,
-                                             defs::char_buf_cspan_t message)
+bool TcpClientList::SendMessageToServerAsync(defs::connection_t const& server,
+                                             defs::char_buf_cspan_t    message)
 {
-    std::lock_guard<std::mutex> lock(m_mapMutex);
+    client_ptr_t clientPtr;
 
-    auto clientPtr = FindTcpClient(server);
-
-    if (clientPtr == nullptr)
     {
-        clientPtr = CreateTcpClient(server);
+        std::lock_guard<std::mutex> lock(m_mapMutex);
+        clientPtr = FindTcpClient(server);
+
+        if (!clientPtr)
+        {
+            clientPtr = CreateTcpClient(server);
+        }
     }
 
-    if (clientPtr != nullptr)
+    if (clientPtr)
     {
         return clientPtr->SendMessageToServerAsync(message);
     }
@@ -176,25 +208,76 @@ bool TcpClientList::SendMessageToServerAsync(defs::connection_t const&  server,
     return false;
 }
 
-bool TcpClientList::SendMessageToServerSync(defs::connection_t const&  server,
-                                            defs::char_buf_cspan_t message)
+TcpConnection::SendBuffer TcpClientList::AcquireAsyncSendBuffer(defs::connection_t const& server,
+                                                                size_t                    wireBytes)
 {
-    std::lock_guard<std::mutex> lock(m_mapMutex);
+    client_ptr_t clientPtr;
 
-    bool success   = false;
-    auto clientPtr = FindTcpClient(server);
-
-    if (clientPtr == nullptr)
     {
-        clientPtr = CreateTcpClient(server);
+        std::lock_guard<std::mutex> lock(m_mapMutex);
+
+        clientPtr = FindTcpClient(server);
+
+        if (!clientPtr)
+        {
+            clientPtr = CreateTcpClient(server);
+        }
     }
 
-    if (clientPtr != nullptr)
+    if (clientPtr)
     {
-        success = clientPtr->SendMessageToServerSync(message);
+        return clientPtr->AcquireAsyncSendBuffer(wireBytes);
     }
 
-    return success;
+    return {};
+}
+
+bool TcpClientList::SendMessageToServerAsync(defs::connection_t const& server,
+                                             TcpConnection::SendBuffer buffer)
+{
+    if (!buffer)
+    {
+        return false;
+    }
+
+    client_ptr_t clientPtr;
+
+    {
+        std::lock_guard<std::mutex> lock{m_mapMutex};
+        clientPtr = FindTcpClient(server);
+    }
+
+    if (clientPtr)
+    {
+        return clientPtr->SendMessageToServerAsync(std::move(buffer));
+    }
+
+    return false;
+}
+
+bool TcpClientList::SendMessageToServerSync(defs::connection_t const& server,
+                                            defs::char_buf_cspan_t    message)
+{
+
+    client_ptr_t clientPtr;
+
+    {
+        std::lock_guard<std::mutex> lock(m_mapMutex);
+
+        clientPtr = FindTcpClient(server);
+
+        if (!clientPtr)
+        {
+            clientPtr = CreateTcpClient(server);
+        }
+    }
+
+    if (clientPtr)
+    {
+        return clientPtr->SendMessageToServerSync(message);
+    }
+
+    return false;
 }
 
 auto TcpClientList::CreateTcpClient(defs::connection_t const& server) -> client_ptr_t
@@ -240,9 +323,12 @@ auto TcpClientList::FindTcpClient(defs::connection_t const& server) const -> cli
 
 void TcpClientList::ClearList()
 {
-    std::lock_guard<std::mutex> lock(m_mapMutex);
+    client_map_t clients;
 
-    m_clientMap.clear();
+    {
+        std::lock_guard<std::mutex> lock{m_mapMutex};
+        clients.swap(m_clientMap);
+    }
 }
 
 void TcpClientList::GetServerList(std::list<defs::connection_t>& serverDetailsList) const
@@ -259,13 +345,15 @@ void TcpClientList::GetServerList(std::list<defs::connection_t>& serverDetailsLi
 
 auto TcpClientList::GetServerList() const -> std::vector<defs::connection_t>
 {
-    std::lock_guard<std::mutex> lock(m_mapMutex);
-
     std::vector<defs::connection_t> serverDetailsList;
 
-    for (auto const& clientItr : m_clientMap)
     {
-        serverDetailsList.emplace_back(clientItr.first);
+        std::lock_guard<std::mutex> lock(m_mapMutex);
+
+        for (auto const& clientItr : m_clientMap)
+        {
+            serverDetailsList.emplace_back(clientItr.first);
+        }
     }
 
     return serverDetailsList;
@@ -273,9 +361,12 @@ auto TcpClientList::GetServerList() const -> std::vector<defs::connection_t>
 
 size_t TcpClientList::NumberOfUnsentAsyncMessages(const defs::connection_t& server) const
 {
-    std::lock_guard<std::mutex> lock(m_mapMutex);
+    client_ptr_t clientPtr;
 
-    auto clientPtr = FindTcpClient(server);
+    {
+        std::lock_guard<std::mutex> lock(m_mapMutex);
+        clientPtr = FindTcpClient(server);
+    }
 
     if (clientPtr)
     {
@@ -283,6 +374,23 @@ size_t TcpClientList::NumberOfUnsentAsyncMessages(const defs::connection_t& serv
     }
 
     return 0;
+}
+
+AsyncSendStats TcpClientList::GetAsyncSendStats(const defs::connection_t& server) const
+{
+    client_ptr_t clientPtr;
+
+    {
+        std::lock_guard<std::mutex> lock(m_mapMutex);
+        clientPtr = FindTcpClient(server);
+    }
+
+    if (clientPtr)
+    {
+        return clientPtr->GetAsyncSendStats();
+    }
+
+    return AsyncSendStats{};
 }
 
 } // namespace tcp

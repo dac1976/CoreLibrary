@@ -378,6 +378,136 @@ public:
             return false;
         }
     }
+
+    /*!
+     * \brief Build an message from a raw payload in a leased TCP send buffer
+     *        and post it for asynchronous transmission.
+     * \param[in] message Non-empty payload to copy after the HGL header.
+     * \param[in] messageId Command ID to write into the header.
+     * \param[in] responseAddress Address and port for replies. If set to
+     *           defs::NULL_CONNECTION, uses the local TCP endpoint.
+     * \return True if the message was posted for asynchronous sending. False if
+     *         the payload is invalid, a pool lease cannot be acquired, or building
+     *         or posting the message fails.
+     * \note Pooling must be enabled and the complete frame must fit in one slot.
+     *       A successful return indicates that the frame was queued for sending.
+     */
+    bool SendMessageToServerPooledAsync(
+        defs::char_buf_cspan_t message, int32_t messageId,
+        const defs::connection_t& responseAddress = defs::NULL_CONNECTION)
+    {
+        const size_t headerBytes  = sizeof(HGL_MSG_HDR);
+        const size_t maxWireBytes = (std::numeric_limits<uint32_t>::max)();
+
+        if (message.empty() || message.size() > maxWireBytes - headerBytes)
+        {
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lock{m_sendMutex};
+
+        try
+        {
+            auto buffer = m_tcpClient.AcquireAsyncSendBuffer(headerBytes + message.size());
+
+            if (!buffer)
+            {
+                return false;
+            }
+
+            // Acquisition has already connected if needed.
+            const auto fallbackResponseAddress = (responseAddress == defs::NULL_CONNECTION)
+                                                     ? m_tcpClient.GetClientDetailsForServer()
+                                                     : defs::NULL_CONNECTION;
+
+            const defs::char_buf_span_t destination{buffer.Data(), buffer.Size()};
+
+            if (!messages::BuildMessageInto(destination,
+                                            message,
+                                            messageId,
+                                            responseAddress,
+                                            fallbackResponseAddress,
+                                            m_messageBuilder))
+            {
+                return false;
+            }
+
+            return m_tcpClient.SendMessageToServerAsync(std::move(buffer));
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    /*!
+     * \brief Serialise an object, build its message in a leased TCP send
+     *        buffer, and post it for asynchronous transmission.
+     *
+     * The object is first serialised into the builder's scratch buffer. Once
+     * the wire length is known, the builder writes the header and copies the
+     * serialised payload directly into the leased buffer.
+     *
+     * \tparam T Type of the object to serialise.
+     * \tparam A Output archive type. Defaults to serialize::archives::out_port_bin_t.
+     * \param[in] messageId Command ID to write into the header.
+     * \param[in] message Object to serialise.
+     * \param[in] responseAddress Address and port for replies. If set to
+     *           defs::NULL_CONNECTION, uses the local TCP endpoint.
+     * \return True if the message was posted for asynchronous sending. False if
+     *         serialisation fails, a pool lease cannot be acquired, or building
+     *         or posting the message fails.
+     * \note Pooling must be enabled and the complete frame must fit in one slot.
+     *       A successful return indicates that the frame was queued for sending.
+     */
+    template <typename T, typename A = serialize::archives::out_port_bin_t>
+    bool SendMessageToServerPooledAsync(
+        int32_t messageId, const T& message,
+        const defs::connection_t& responseAddress = defs::NULL_CONNECTION)
+    {
+        std::lock_guard<std::mutex> lock{m_sendMutex};
+
+        try
+        {
+            // Use the typed accessor here so the fallback can connect on demand
+            // before the builder starts framing the message.
+            const auto fallbackResponseAddress = (responseAddress == defs::NULL_CONNECTION)
+                                                     ? GetClientDetailsForServer()
+                                                     : defs::NULL_CONNECTION;
+
+            TcpConnection::SendBuffer buffer;
+
+            const bool built = messages::BuildMessageInto<T, A>(
+                messageId,
+                message,
+                responseAddress,
+                fallbackResponseAddress,
+                m_messageBuilder,
+                [&](size_t wireBytes) -> defs::char_buf_span_t
+                {
+                    buffer = m_tcpClient.AcquireAsyncSendBuffer(wireBytes);
+
+                    if (!buffer)
+                    {
+                        return {};
+                    }
+
+                    return defs::char_buf_span_t(buffer.Data(), buffer.Size());
+                });
+
+            if (!built)
+            {
+                return false;
+            }
+
+            return m_tcpClient.SendMessageToServerAsync(std::move(buffer));
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
     /*!
      * \brief Send a message buffer to the server asynchronously.
      * \param[in] message - Message buffer.
@@ -423,6 +553,14 @@ public:
     size_t NumberOfUnsentAsyncMessages() const
     {
         return m_tcpClient.NumberOfUnsentAsyncMessages();
+    }
+    /*!
+     * \brief Get async sending stats.
+     * \return Stats object
+     */
+    AsyncSendStats GetAsyncSendStats() const
+    {
+        return m_tcpClient.GetAsyncSendStats();
     }
 
 private:

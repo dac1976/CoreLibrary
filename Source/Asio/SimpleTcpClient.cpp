@@ -143,11 +143,33 @@ bool SimpleTcpClient::SendMessageToServerSync(defs::char_buf_cspan_t message)
     return m_tcpTypedClient.SendMessageToServerSync(message);
 }
 
+bool SimpleTcpClient::SendMessageToServerPooledAsync(defs::char_buf_cspan_t message,
+                                                     int32_t messageId, 
+                                                     const defs::connection_t& responseAddress)
+{
+    return m_tcpTypedClient.SendMessageToServerPooledAsync(
+        message, messageId, responseAddress);
+}
+
 size_t SimpleTcpClient::NumberOfUnsentAsyncMessages() const
 {
     return m_tcpTypedClient.NumberOfUnsentAsyncMessages();
 }
 
+AsyncSendStats SimpleTcpClient::GetAsyncSendStats() const
+{
+    return m_tcpTypedClient.GetAsyncSendStats();
+}
+
+messages::MessagePoolStatistics SimpleTcpClient::GetRecvPoolStats() const
+{
+    return m_messageHandler.GetMessagePoolStats();
+}
+
+void SimpleTcpClient::ResetRecvPoolStats()
+{
+    m_messageHandler.ResetMessagePoolStats();
+}
 } // namespace tcp
 } // namespace asio
 } // namespace core_lib

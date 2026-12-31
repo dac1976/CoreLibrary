@@ -29,8 +29,9 @@
 #define TCPSERVER
 
 #include "IoContextThreadGroup.h"
-#include "TcpConnections.h"
 #include "Threads/SyncEvent.h"
+#include "TcpConnections.h"
+#include "AsioDefines.h"
 
 /*! \brief The core_lib namespace. */
 namespace core_lib
@@ -142,6 +143,12 @@ public:
      */
     defs::connection_t GetServerDetailsForClient(const defs::connection_t& client) const;
     /*!
+     * \brief Retrieve this server's connection details for a given client.
+     * \param[in] client - A client's connection details.
+     * \return boolean to denote of conenction exists
+     */
+    bool ServerDetailsExistForClient(const defs::connection_t& client) const;
+    /*!
      * \brief Retrieve this server's listen port.
      * \return The listen port.
      */
@@ -168,21 +175,46 @@ public:
      * success or failure reported, unlessa an exception is thrown. This
      * method gives best performance when sending.
      */
-    bool SendMessageToClientAsync(const defs::connection_t&  client,
-                                  defs::char_buf_cspan_t message) const;
+    bool SendMessageToClientAsync(const defs::connection_t& client,
+                                  defs::char_buf_cspan_t    message) const;
+
+    /*!
+     * \brief Acquire the next avaiable send buffer from the async send pool to use in external
+     * caller to build message.
+     * \param[in] wireBytes - required message size.
+     * \return SendBUffer object.
+     *
+     * NOTE: this apprach is more performant then the usual send async because it allows the
+     * external caller to fill the TcpConnection message pool item's memory directly, reducing
+     * temporary buffers and copying.
+     */
+    TcpConnection::SendBuffer AcquireAsyncSendBuffer(const defs::connection_t& client,
+                                                     size_t                    wireBytes) const;
+    /*!
+     * \brief Send using TCP async a filled out SendBuffer.
+     * \param[in] message - Message buffer to send; must be passed in as std::move(buffer).
+     * \return Success flag
+     *
+     * NOTE: this apprach is more performant then the usual send async because it allows the
+     * external caller to fill the TcpConnection message pool item's memory directly, reducing
+     * temporary buffers and copying.
+     */
+    bool SendMessageToClientAsync(const defs::connection_t& client,
+                                  TcpConnection::SendBuffer buffer) const;
+
     /*!
      * \brief Send a message buffer to a client synchronously.
      * \param[in] client - Client connection details.
      * \param[in] message - Message buffer.
      */
-    bool SendMessageToClientSync(const defs::connection_t&  client,
-                                 defs::char_buf_cspan_t message) const;
+    bool SendMessageToClientSync(const defs::connection_t& client,
+                                 defs::char_buf_cspan_t    message) const;
     /*!
      * \brief Send a message buffer to all clients asynchronously.
      * \param[in] message - Message buffer.
      *
      * This function is asynchronous so will return immediately, with no
-     * success or failure reported, unless a an exception is thrown. This
+     * success or failure reported, unless an exception is thrown. This
      * method gives best performance when sending.
      */
     void SendMessageToAllClients(defs::char_buf_cspan_t message) const;
@@ -192,7 +224,12 @@ public:
      * \return Number of unsent messages
      */
     size_t NumberOfUnsentAsyncMessages(const defs::connection_t& client) const;
-
+    /*!
+     * \brief Get async sending stats.
+     * \param[in] client - Target connection details.
+     * \return Stats object
+     */
+    AsyncSendStats GetAsyncSendStats(const defs::connection_t& client) const;
     /*!
      * \brief Tells if a given client is currently connected to the server
      * \param[in] target - Target connection details.
@@ -211,6 +248,8 @@ private:
     void AcceptHandler(const defs::tcp_conn_ptr_t& connection, const boost_sys::error_code& error);
     /*! \brief Process closing the acceptor. */
     void ProcessCloseAcceptor();
+    /*! \brief Close and drain acceptor. */
+    void CloseAndDrainAcceptor();
 
 private:
     /*! \brief I/O service thread group. */
@@ -236,7 +275,9 @@ private:
     /*! \brief TCP connections object. */
     std::shared_ptr<TcpConnections> m_clientConnections;
     /*! \brief Close event. */
-    threads::SyncEvent m_closedEvent;
+    std::shared_ptr<threads::SyncEvent> m_acceptDrained;
+    bool m_acceptClosing{false};
+    bool m_acceptPending{false};
 };
 
 } // namespace tcp

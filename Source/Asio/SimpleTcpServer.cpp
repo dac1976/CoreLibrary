@@ -91,6 +91,11 @@ auto SimpleTcpServer::GetServerDetailsForClient(const defs::connection_t& client
     return m_tcpTypedServer.GetServerDetailsForClient(client);
 }
 
+bool SimpleTcpServer::ServerDetailsExistForClient(const defs::connection_t& client) const
+{
+    return m_tcpTypedServer.ServerDetailsExistForClient(client);
+}
+
 uint16_t SimpleTcpServer::ListenPort() const
 {
     return m_tcpTypedServer.ListenPort();
@@ -169,6 +174,14 @@ bool SimpleTcpServer::SendMessageToClientSync(const defs::connection_t& client,
     return m_tcpTypedServer.SendMessageToClientSync(client, message);
 }
 
+bool SimpleTcpServer::SendMessageToClientPooledAsync(
+    const defs::connection_t& client, defs::char_buf_cspan_t message, int32_t messageId,
+    const defs::connection_t& responseAddress) const
+{
+    return m_tcpTypedServer.SendMessageToClientPooledAsync(
+        client, message, messageId,responseAddress);
+}
+
 bool SimpleTcpServer::SendMessageToAllClients(defs::char_buf_cspan_t message) const
 {
     return m_tcpTypedServer.SendMessageToAllClients(message);
@@ -179,9 +192,24 @@ size_t SimpleTcpServer::NumberOfUnsentAsyncMessages(const defs::connection_t& cl
     return m_tcpTypedServer.NumberOfUnsentAsyncMessages(client);
 }
 
+AsyncSendStats SimpleTcpServer::GetAsyncSendStats(const defs::connection_t& client) const
+{
+    return m_tcpTypedServer.GetAsyncSendStats(client);
+}
+
 bool SimpleTcpServer::IsConnected(const defs::connection_t& client) const
 {
     return m_tcpTypedServer.IsConnected(client);
+}
+
+messages::MessagePoolStatistics SimpleTcpServer::GetRecvPoolStats() const
+{
+    return m_messageHandler.GetMessagePoolStats();
+}
+
+void SimpleTcpServer::ResetRecvPoolStats()
+{
+    m_messageHandler.ResetMessagePoolStats();
 }
 
 } // namespace tcp

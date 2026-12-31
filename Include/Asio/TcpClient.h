@@ -30,6 +30,7 @@
 
 #include "TcpConnections.h"
 #include "IoContextThreadGroup.h"
+#include "AsioDefines.h"
 
 /*! \brief The core_lib namespace. */
 namespace core_lib
@@ -174,6 +175,27 @@ public:
      */
     bool SendMessageToServerAsync(defs::char_buf_cspan_t message);
     /*!
+     * \brief Acquire the next avaiable send buffer from the async send pool to use in external
+     * caller to build message.
+     * \param[in] wireBytes - required message size.
+     * \return SendBUffer object.
+     *
+     * NOTE: this apprach is more performant then the usual send async because it allows the
+     * external caller to fill the TcpConnection message pool item's memory directly, reducing
+     * temporary buffers and copying.
+     */
+    TcpConnection::SendBuffer AcquireAsyncSendBuffer(size_t wireBytes);
+    /*!
+     * \brief Send using TCP async a filled out SendBuffer.
+     * \param[in] message - Message buffer to send; must be passed in as std::move(buffer).
+     * \return Success flag
+     *
+     * NOTE: this apprach is more performant then the usual send async because it allows the
+     * external caller to fill the TcpConnection message pool item's memory directly, reducing
+     * temporary buffers and copying.
+     */
+    bool SendMessageToServerAsync(TcpConnection::SendBuffer buffer);
+    /*!
      * \brief Send a message buffer to the server synchronously.
      * \param[in] message - Message buffer.
      * \return Returns the success state of the send as a boolean.
@@ -184,6 +206,11 @@ public:
      * \return Number of nsent messages
      */
     size_t NumberOfUnsentAsyncMessages() const;
+    /*!
+     * \brief Get async sending stats.
+     * \return Stats object
+     */
+    AsyncSendStats GetAsyncSendStats() const;
 
 private:
     /*! \brief Create conenction to server. */
