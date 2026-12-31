@@ -372,6 +372,35 @@ auto MessageBuilder::Build(defs::char_buf_cspan_t message, int32_t messageId,
     return m_messageBuffer;
 }
 
+bool MessageBuilder::BuildInto(defs::char_buf_span_t destination, defs::char_buf_cspan_t message,
+                               int32_t messageId,
+                               const defs::connection_t& responseAddress,
+                               defs::eArchiveType        archiveType) const
+{
+    const size_t headerBytes = sizeof(defs::MessageHeader);
+
+    if (message.empty() || destination.size() < headerBytes ||
+        destination.size() - headerBytes != message.size() ||
+        destination.size() > (std::numeric_limits<uint32_t>::max)())
+    {
+        return false;
+    }
+
+    defs::MessageHeader header{};
+	
+	FillHeader(m_magicString,
+               archiveType,
+               messageId,
+               responseAddress,
+               static_cast<uint32_t>(destination.size()),
+               header);
+
+    std::memcpy(destination.data(), &header, headerBytes);
+    std::memcpy(destination.data() + headerBytes, message.data(), message.size());
+
+    return true;
+}
+
 } // namespace messages
 } // namespace asio
 } // namespace core_lib

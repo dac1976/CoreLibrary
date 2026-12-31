@@ -136,7 +136,7 @@ private:
     std::string m_magicString;
 #else
     /*! \brief Magic string. */
-    std::string m_magicString{defs::DEFAULT_MAGIC_STRING};
+    std::string m_magicString{static_cast<char const*>(defs::DEFAULT_MAGIC_STRING)};
 #endif
 	/*! \brief The message pool. */
     std::shared_ptr<msg_pool_t> m_msgPool;
@@ -398,6 +398,82 @@ public:
         return m_messageBuffer;
     }
 
+    /*!
+     * \brief Write an header and an existing payload into a caller-provided buffer.
+     *        The destination must be exactly sizeof(defs::MessageHeader) + message.size()
+     *        bytes long. The source payload and destination must not overlap.
+     * \param[out] destination Writable buffer for the complete HGL message.
+     * \param[in] message Non-empty payload to copy after the header.
+     * \param[in] messageId Command ID to write into the header.
+     * \param[in] responseAddress Address and port for replies.
+     * \param[in] archiveType Archive type of the payload. Defaults to raw.
+     * \return True if the complete message was written. False if the payload is
+     *         empty, the destination size does not match, or the total length
+     *         cannot be represented in the HGL header.
+     */
+    bool BuildInto(defs::char_buf_span_t destination, defs::char_buf_cspan_t message,
+                   int32_t messageId, const defs::connection_t& responseAddress,
+                   defs::eArchiveType archiveType = defs::eArchiveType::raw) const;
+
+    /*!
+     * \brief Serialise an object and write the complete message into a
+     *        caller-provided buffer.
+     *        The object is first serialised into the builder's scratch buffer.
+     *        The builder then calls acquireDestination with the exact wire size,
+     *        including the header. The callable must return a writable span of
+     *        exactly that size, or an empty span if storage is unavailable. The caller
+     *        owns the destination storage and must keep it valid until this call returns.
+     *        Calls that use the same builder's serialisation scratch buffer must be
+     *        externally synchronised.
+     * \tparam T Type of the object to serialise.
+     * \tparam A Output archive type used to serialise the object.
+     * \tparam AcquireDestination Callable accepting a size_t byte count and
+     *         returning a defs::char_buf_span_t.
+     * \param[in] messageId Command ID to write into the header.
+     * \param[in] message Object to serialise.
+     * \param[in] responseAddress Address and port for replies.
+     * \param[in] acquireDestination Callable that provides writable storage
+     *           after the wire size is known.
+     * \return True if the complete message was written. False if the wire size
+     *         cannot be represented in the header or the destination is unavailable
+     *         or incorrectly sized.
+     * \throws std::runtime_error If serialisation produces an empty payload.
+     * \note Exceptions from serialisation or the destination callable propagate
+     *       to the caller.
+     */
+    template <typename T, typename A, typename AcquireDestination>
+    bool BuildInto(int32_t messageId, const T& message,
+                   const defs::connection_t& responseAddress,
+                   AcquireDestination&& acquireDestination) const
+    {
+        serialize::ToCharVector<T, A>(message, m_serialisationBuffer);
+
+        if (m_serialisationBuffer.empty())
+        {
+            BOOST_THROW_EXCEPTION(std::runtime_error("cannot serialize message"));
+        }
+
+        const size_t headerBytes  = sizeof(defs::MessageHeader);
+        const size_t maxWireBytes = (std::numeric_limits<uint32_t>::max)();
+
+        if (m_serialisationBuffer.size() > maxWireBytes - headerBytes)
+        {
+            return false;
+        }
+
+        const auto wireBytes   = headerBytes + m_serialisationBuffer.size();
+        const auto destination = acquireDestination(wireBytes);
+
+        const defs::char_buf_cspan_t payload{m_serialisationBuffer.data(),
+                                             m_serialisationBuffer.size()};
+
+        return BuildInto(destination,
+                         payload,
+                         messageId,
+                         responseAddress,
+                         ArchiveTypeToEnum<A>().Enumerate());
+    }
+
 private:
 #ifdef USE_DEFAULT_CONSTRUCTOR_
     /*! \brief Magic string. */
@@ -485,6 +561,84 @@ BuildMessage(const T& message, int32_t messageId, const defs::connection_t& resp
     auto responseConn =
         (responseAddress == defs::NULL_CONNECTION) ? fallbackResponseAddress : responseAddress;
     return messageBuilder.template Build<T, A>(message, messageId, responseConn);
+}
+
+/*!
+ * \brief Build an HGL message from a raw payload into caller-provided storage.
+ *
+ * The destination must be exactly sizeof(HGL_MSG_HDR) + message.size() bytes
+ * long. The source payload and destination must not overlap.
+ *
+ * \tparam MsgBldr Message builder type providing BuildInto().
+ * \param[out] destination Writable buffer for the complete HGL message.
+ * \param[in] message Non-empty payload to copy after the header.
+ * \param[in] commandId Command ID to write into the header.
+ * \param[in] msgID Message ID to write into the header.
+ * \param[in] packetID Packet ID to write into the header.
+ * \param[in] responseAddress Address and port for replies.
+ * \param[in] fallbackResponseAddress Address and port used when responseAddress
+ *           is defs::NULL_CONNECTION.
+ * \param[in] messageBuilder Builder used to write the header and payload.
+ * \return True if the message was written. False if the payload is empty,
+ *         the destination size is incorrect, or the wire length is invalid.
+ */
+template <typename MsgBldr>
+bool BuildMessageInto(defs::char_buf_span_t destination, defs::char_buf_cspan_t message,
+                      int32_t commandId, int32_t msgID, int32_t packetID,
+                      const defs::connection_t& responseAddress,
+                      const defs::connection_t& fallbackResponseAddress,
+                      const MsgBldr&            messageBuilder)
+{
+    const auto& responseConn =
+        (responseAddress == defs::NULL_CONNECTION) ? fallbackResponseAddress : responseAddress;
+
+    return messageBuilder.BuildInto(destination, message, commandId, msgID, packetID, responseConn);
+}
+
+/*!
+ * \brief Serialise an object and build its HGL message into caller-provided storage.
+ *
+ * The builder calls acquireDestination after serialisation, when the exact
+ * wire size is known. The callable must return a writable span of that size
+ * or an empty span if storage is unavailable. The caller must keep the
+ * destination storage valid until this call returns.
+ *
+ * \tparam T Type of the object to serialise.
+ * \tparam A Output archive type used to serialise the object.
+ * \tparam MsgBldr Message builder type providing BuildInto().
+ * \tparam AcquireDestination Callable taking the wire size in bytes and
+ *         returning a defs::char_buf_span_t.
+ * \param[in] messageCommand Command ID to write into the header.
+ * \param[in] message Object to serialise.
+ * \param[in] msgID Message ID to write into the header.
+ * \param[in] packetID Packet ID to write into the header.
+ * \param[in] responseAddress Address and port for replies.
+ * \param[in] fallbackResponseAddress Address and port used when responseAddress
+ *           is defs::NULL_CONNECTION.
+ * \param[in] messageBuilder Builder used to serialise and frame the message.
+ * \param[in] acquireDestination Callable that provides the destination storage.
+ * \return True if the message was written. False if the destination is
+ *         unavailable or incorrectly sized, or the wire length is invalid.
+ * \throws std::runtime_error If serialisation produces an empty payload.
+ * \note The caller must synchronise access to the builder's serialisation
+ *       scratch buffer. Exceptions from the builder or callable propagate.
+ */
+template <typename T, typename A, typename MsgBldr, typename AcquireDestination>
+bool BuildMessageInto(int32_t messageCommand, const T& message, int32_t msgID, int32_t packetID,
+                      const defs::connection_t& responseAddress,
+                      const defs::connection_t& fallbackResponseAddress,
+                      const MsgBldr& messageBuilder, AcquireDestination&& acquireDestination)
+{
+    const auto& responseConn =
+        (responseAddress == defs::NULL_CONNECTION) ? fallbackResponseAddress : responseAddress;
+
+    return messageBuilder.template BuildInto<T, A>(
+        messageCommand,
+        message,
+        msgID,
+        packetID,
+        responseConn,
+        std::forward<AcquireDestination>(acquireDestination));
 }
 
 /*!
